@@ -23,6 +23,7 @@ import {
   WAD,
 } from "./morpho";
 import { publicClient, isLocalFork } from "./client";
+import { fund, balances, faucetEnabled, FaucetDisabled } from "./faucet";
 import { PositionFactoryAbi } from "./abis.generated";
 
 /**
@@ -323,6 +324,7 @@ const server = Bun.serve({
          */
         wallet: walletChainParams(),
         morpho: MORPHO[env.chain as keyof typeof MORPHO] ?? null,
+        faucet: faucetEnabled(),
         hasApiKey: env.bebopSourceAuth.length > 0,
         bebopSource: env.bebopSource || null,
         markets: Object.entries(MORPHO_MARKETS).map(([name, p]) => ({
@@ -348,6 +350,34 @@ const server = Bun.serve({
         try {
           return json(await priceOrder((await req.json()) as QuoteBody));
         } catch (e) {
+          return fail(e);
+        }
+      },
+    },
+
+    /**
+     * Fork-truth wallet balances. Worth its own endpoint because MetaMask reads the NATIVE
+     * balance from its own indexer on chain 8453 and reports 0 ETH against a fork.
+     */
+    "/api/balances": async (req) => {
+      try {
+        const raw = new URL(req.url).searchParams.get("address");
+        if (!raw || !isAddress(raw)) throw new Error("address query param must be an address");
+        return json({ address: getAddress(raw), ...(await balances(getAddress(raw))) });
+      } catch (e) {
+        return fail(e);
+      }
+    },
+
+    /** Local fork only — guarded in src/faucet.ts, not just hidden in the UI. */
+    "/api/faucet": {
+      POST: async (req) => {
+        try {
+          const { address } = (await req.json()) as { address: string };
+          if (!isAddress(address)) throw new Error("address must be an address");
+          return json(await fund(getAddress(address)));
+        } catch (e) {
+          if (e instanceof FaucetDisabled) return json({ error: e.message }, 403);
           return fail(e);
         }
       },
