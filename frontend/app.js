@@ -160,6 +160,12 @@ function renderQuote() {
   const { market: m, swap: s, health: h, position: p, tx } = quote;
   const drop = h.priceDropToLiquidation;
 
+  // The contract asserts minHealthFactor as a postcondition, so a quote can price fine and
+  // still revert on open. Say so here instead of letting the user find out by burning gas.
+  // Closed form for the ceiling: HF = L*lltv/(L-1) >= minHf  =>  L <= minHf/(minHf - lltv).
+  const willRevert = h.postHf != null && h.postHf < h.minHf;
+  const levCeiling = h.minHf > m.lltv ? h.minHf / (h.minHf - m.lltv) : m.maxLeverage;
+
   $("quoteBody").innerHTML = `
     <div class="body">
       <div class="hero">
@@ -183,7 +189,8 @@ function renderQuote() {
         <div>
           <div class="sub">Health</div>
           ${kv("Health factor", `<span class="${hfClass(h.preHf)}">${hfText(h.preHf)}</span><span class="arrow">→</span><span class="${hfClass(h.postHf)}">${hfText(h.postHf)}</span>`)}
-          ${kv("Min accepted", num(h.minHf, 2))}
+          ${kv("Min accepted", num(h.minHf, 2), willRevert ? "bad" : "")}
+          ${kv("Leverage ceiling", `${num(levCeiling, 2)}×`, willRevert ? "bad" : "")}
           ${kv("LLTV", pct(m.lltv, 0))}
           ${kv("Liquidation price", `${usd(h.liquidationPrice)} ${m.loanSymbol}`)}
           ${kv("Buffer to liq.", drop == null ? "—" : pct(drop, 1), drop != null && drop < 0.15 ? "bad" : drop != null && drop < 0.3 ? "warn" : "good")}
@@ -194,8 +201,9 @@ function renderQuote() {
           ${kv("Collateral", `${num(h.postCollateral, 6)} ${m.collateralSymbol}`)}
           ${kv("Debt", `${usd(h.postDebt)} ${m.loanSymbol}`)}
           ${kv("Exposure", `${usd(h.exposure)} ${m.loanSymbol}`)}
-          ${kv("Equity", `${usd(h.equity)} ${m.loanSymbol}`)}
-          ${kv("Leverage", `${num(h.exposure / h.equity, 2)}×`)}
+          ${kv("Equity added", `${usd(h.equityAdded)} ${m.loanSymbol}`)}
+          ${kv("Total equity", `${usd(h.postEquity)} ${m.loanSymbol}`)}
+          ${kv("Leverage", h.postLeverage == null ? "—" : `${num(h.postLeverage, 2)}×`)}
         </div>
 
         <div>
@@ -217,14 +225,22 @@ function renderQuote() {
       ${s.warnings?.length ? `<div class="msg err" style="margin-top:.9rem">${s.warnings.map((w) => w.message).join("<br>")}</div>` : ""}
 
       <div class="actions">
-        <div id="txMsg"></div>
+        <div id="txMsg">${
+          willRevert
+            ? `<div class="msg err">Post-open health factor ${num(h.postHf, 3)} is below your minimum ${num(h.minHf, 2)}. The contract asserts this and would revert. Drop to ${num(Math.floor(levCeiling * 10) / 10, 1)}× or lower, or reduce the minimum health factor.</div>`
+            : ""
+        }</div>
         ${tx.approve ? `<button class="ghost" id="approveBtn">Approve ${num(h.equity, 2)} ${m.loanSymbol}</button>` : ""}
-        <button id="openBtn">Open ${num(h.exposure / h.equity, 1)}× position</button>
+        <button id="openBtn"${willRevert ? " disabled" : ""}>${
+          willRevert
+            ? "Health factor too low"
+            : `${h.preDebt > 0 ? "Add to" : "Open"} position${h.postLeverage ? ` — ${num(h.postLeverage, 1)}× after` : ""}`
+        }</button>
       </div>
     </div>`;
 
   if (tx.approve) $("approveBtn").onclick = () => runTx(tx.approve, "Approval", false);
-  $("openBtn").onclick = () => runTx(tx.open, "Open", true);
+  if (!willRevert) $("openBtn").onclick = () => runTx(tx.open, "Open", true);
 
   startCountdown();
 }
