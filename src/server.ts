@@ -6,8 +6,8 @@
  * web3 library — it asks here for a quote and gets back ready-to-send calldata, then uses
  * window.ethereum only to sign and broadcast.
  */
-import { parseUnits, formatUnits, isAddress, getAddress, encodeFunctionData, erc20Abi, type Address } from "viem";
-import { env, MORPHO, MORPHO_MARKETS, tokenAt, factoryAddress, type MarketName } from "./config";
+import { parseUnits, formatUnits, isAddress, getAddress, encodeFunctionData, erc20Abi, type Address, type Hex } from "viem";
+import { env, CHAINS, MORPHO, MORPHO_MARKETS, tokenAt, factoryAddress, type MarketName } from "./config";
 import { quote, chains, secondsToExpiry, BebopError, type BebopApi } from "./bebop";
 import {
   getMarketState,
@@ -18,6 +18,7 @@ import {
   liquidationPrice,
   formatPrice,
   factoryAbi,
+  marketId,
   ORACLE_PRICE_SCALE,
   WAD,
 } from "./morpho";
@@ -38,6 +39,37 @@ const VENUES = {
     settlement: "0xbeb0b0623f66bE8cE162EbDfA2ec543A522F4ea6",
   },
 } as const satisfies Record<BebopApi, { router: Address; settlement: Address }>;
+
+/** EIP-3085 descriptor for `wallet_addEthereumChain` / `wallet_switchEthereumChain`. */
+function walletChainParams() {
+  const chainId = CHAINS[env.chain].id;
+  return {
+    chainId: `0x${chainId.toString(16)}`,
+    chainName: isLocalFork ? `${CHAINS[env.chain].name} (local fork)` : CHAINS[env.chain].name,
+    nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+    // Public URL off a fork: env.rpcUrl carries our API key and must not reach the browser.
+    rpcUrls: [isLocalFork ? env.rpcUrl : "https://mainnet.base.org"],
+    blockExplorerUrls: isLocalFork ? [] : ["https://basescan.org"],
+  };
+}
+
+/** `cast` one-liners so a position can be verified straight off the chain. */
+function verifyCommands(morpho: Address, id: Hex, position: Address, oracle: Address) {
+  const rpc = isLocalFork ? env.rpcUrl : "$RPC_URL";
+  const at = (sig: string, target: Address, args = "") => `cast call ${target} "${sig}" ${args}--rpc-url ${rpc}`;
+  return [
+    { label: "position (supplyShares, borrowShares, collateral)",
+      cmd: at("position(bytes32,address)(uint256,uint128,uint128)", morpho, `${id} ${position} `) },
+    { label: "market totals (supply, supplyShares, borrow, borrowShares, lastUpdate, fee)",
+      cmd: at("market(bytes32)(uint128,uint128,uint128,uint128,uint128,uint128)", morpho, `${id} `) },
+    { label: "market params from the id (proves the id is this market)",
+      cmd: at("idToMarketParams(bytes32)(address,address,address,address,uint256)", morpho, `${id} `) },
+    { label: "oracle price, collateral in loan units scaled 1e36",
+      cmd: at("price()(uint256)", oracle) },
+    { label: "who owns this position clone",
+      cmd: at("owner()(address)", position) },
+  ];
+}
 
 type QuoteBody = {
   market: MarketName;
@@ -278,11 +310,18 @@ const server = Bun.serve({
       }
       return json({
         chain: env.chain,
-        chainId: publicClient.chain?.id,
-        rpcUrl: env.rpcUrl,
         isLocalFork,
         blockNumber,
         factory,
+        /**
+         * EIP-3085 params, passed verbatim to wallet_addEthereumChain. The server is the
+         * single source of truth for which network the app is on — the frontend holds no
+         * chain constants at all.
+         *
+         * rpcUrls NEVER contains env.rpcUrl off a fork: that's our keyed endpoint and the
+         * browser must not see the key. Wallets use a public Base RPC instead.
+         */
+        wallet: walletChainParams(),
         morpho: MORPHO[env.chain as keyof typeof MORPHO] ?? null,
         hasApiKey: env.bebopSourceAuth.length > 0,
         bebopSource: env.bebopSource || null,
@@ -322,6 +361,7 @@ const server = Bun.serve({
         const factory = factoryAddress();
         if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
 
+        const morphoAddress = MORPHO[env.chain as keyof typeof MORPHO]!.morpho;
         const positions = await listPositions(factory, owner);
         const enriched = await Promise.all(
           positions.map(async (p) => {
@@ -351,6 +391,8 @@ const server = Bun.serve({
                 collateral.decimals,
                 loan.decimals,
               ),
+              // keccak stays server-side; the browser has no crypto lib and needs none.
+              verify: verifyCommands(morphoAddress, marketId(params), p.address, params.oracle),
             };
           }),
         );
