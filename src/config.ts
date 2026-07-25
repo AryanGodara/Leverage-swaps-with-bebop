@@ -1,5 +1,6 @@
 import { base, mainnet, arbitrum, optimism, polygon, bsc, avalanche } from "viem/chains";
-import type { Address, Chain } from "viem";
+import { isAddress, type Address, type Chain } from "viem";
+import { readFileSync } from "node:fs";
 
 /** Bebop URL slug -> viem chain. Verified live against https://api.bebop.xyz/pmm/chains */
 export const CHAINS = {
@@ -22,6 +23,8 @@ export const env = {
   bebopSourceAuth: process.env.BEBOP_SOURCE_AUTH ?? "",
   chain: (process.env.CHAIN ?? "base") as ChainSlug,
   rpcUrl: process.env.RPC_URL ?? "https://mainnet.base.org",
+  /** Set by `make deploy-local`, or explicitly for a real deployment. See factoryAddress(). */
+  factoryAddress: process.env.FACTORY_ADDRESS as Address | undefined,
   privateKey: process.env.PRIVATE_KEY as `0x${string}` | undefined,
   port: Number(process.env.PORT ?? 3000),
 };
@@ -106,6 +109,21 @@ const byAddress = new Map(
     { symbol, ...t },
   ]),
 );
+
+/**
+ * The PositionFactory address. `make deploy-local` writes .factory.local (gitignored) so a
+ * fresh anvil fork doesn't need an env edit and a server restart; FACTORY_ADDRESS wins if
+ * set. Read per call rather than cached, so redeploying is picked up live.
+ */
+export function factoryAddress(): Address | null {
+  if (env.factoryAddress) return env.factoryAddress;
+  try {
+    const s = readFileSync(new URL("../.factory.local", import.meta.url), "utf8").trim();
+    return isAddress(s) ? s : null;
+  } catch {
+    return null;
+  }
+}
 
 /** Decimals are non-negotiable for amount math, so fail loudly on an unknown token. */
 export function tokenAt(address: Address) {

@@ -75,6 +75,14 @@ export type QuoteRequest = {
   feeRecipient?: Address;
   /** The real user, when taker is a contract we route through. */
   originAddress?: Address;
+  /**
+   * Skips Bebop's pre-flight validation of the taker's balance and allowance. Required
+   * when the taker is a contract that doesn't hold the sell token at quote time — which
+   * is our case, since the Position is funded inside the same transaction that swaps (and
+   * may not even be deployed yet). Documented in the /v3/quote description prose rather
+   * than the parameters list; ParaSwap sets it for the same reason.
+   */
+  skipValidation?: boolean;
 };
 
 export type TokenLeg = {
@@ -112,7 +120,15 @@ export type BebopQuote = {
   tx: { chainId: number; from: Address | null; to: Address; value: Hex; data: Hex; gas: number | null } | null;
   /** EIP-712 message. Shape differs: SingleOrder (RFQ) vs JamOrder (Aggregation). */
   toSign: Record<string, unknown> | null;
+  /** RFQ: "SingleOrder" for one-to-one. */
   onchainOrderType?: string | null;
+  /**
+   * RFQ self-execution only. Word index (0-based, 32-byte words after the 4-byte selector)
+   * of the fill amount in tx.data, so it can be patched down to a realized balance:
+   *   hexPos = 10 + offset*64   (string)      bytePos = 4 + offset*32   (calldata)
+   * This is how we handle full-close dust without needing exactAmount == 0.
+   */
+  partialFillOffset?: number | null;
 };
 
 export class BebopError extends Error {
@@ -157,6 +173,7 @@ export async function quote(req: QuoteRequest): Promise<BebopQuote> {
   if (req.fee != null) params.fee = String(req.fee);
   if (req.feeRecipient) params.fee_recipient = req.feeRecipient;
   if (req.originAddress) params.origin_address = req.originAddress;
+  if (req.skipValidation) params.skip_validation = "true";
 
   return get<BebopQuote>(req.api ?? "pmm", req.chain ?? env.chain, "quote", params);
 }

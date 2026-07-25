@@ -1,22 +1,21 @@
-import { createPublicClient, fallback, http } from "viem";
+import { createPublicClient, http } from "viem";
 import { CHAINS, env } from "./config";
 
 /**
- * Two things keep us under public-RPC limits:
- *  - multicall batching folds same-tick readContract calls into one eth_call
- *  - fallback rotates to the next endpoint on `-32016 over rate limit`
- * Point RPC_URL at a paid endpoint and it becomes the primary; the rest stay as backup.
- * ponytail: rank:false keeps the order fixed — no latency probing we don't need.
+ * Never fall back off a local fork. Rotating to a public endpoint would silently read
+ * Base mainnet instead of the fork, which looks like a working app right up until a
+ * position you just opened isn't there.
  */
-const BACKUPS = ["https://base-rpc.publicnode.com", "https://1rpc.io/base", "https://mainnet.base.org"].filter(
-  (u) => u !== env.rpcUrl,
-);
+export const isLocalFork = /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)/.test(env.rpcUrl);
 
+/**
+ * One endpoint. We used to rotate across free public RPCs because they return
+ * `-32016 over rate limit` under modest load and viem doesn't retry that code; a keyed
+ * endpoint removes the problem, and rotation only ever hid it.
+ * multicall batching still folds same-tick reads into one eth_call.
+ */
 export const publicClient = createPublicClient({
   chain: CHAINS[env.chain],
-  transport: fallback(
-    [env.rpcUrl, ...BACKUPS].map((url) => http(url)),
-    { rank: false, retryCount: 2 },
-  ),
+  transport: http(env.rpcUrl, { retryCount: 2 }),
   batch: { multicall: true },
 });

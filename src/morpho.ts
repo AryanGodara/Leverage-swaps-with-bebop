@@ -7,6 +7,7 @@
  */
 import { keccak256, encodeAbiParameters, formatUnits, type Address, type Hex } from "viem";
 import { MORPHO, MORPHO_MARKETS, env, type MarketParams, type MarketName } from "./config";
+export type { MarketName };
 import { publicClient } from "./client";
 
 export const ORACLE_PRICE_SCALE = 10n ** 36n;
@@ -60,6 +61,52 @@ export const morphoOracleAbi = [
   { type: "function", name: "price", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
 ] as const;
 
+const marketParamsTuple = {
+  type: "tuple",
+  components: [
+    { name: "loanToken", type: "address" },
+    { name: "collateralToken", type: "address" },
+    { name: "oracle", type: "address" },
+    { name: "irm", type: "address" },
+    { name: "lltv", type: "uint256" },
+  ],
+} as const;
+
+/** AdaptiveCurveIRM. Returns the borrow rate per second, WAD-scaled. */
+export const irmAbi = [
+  {
+    type: "function",
+    name: "borrowRateView",
+    stateMutability: "view",
+    inputs: [
+      { ...marketParamsTuple, name: "marketParams" },
+      {
+        name: "market",
+        type: "tuple",
+        components: [
+          { name: "totalSupplyAssets", type: "uint128" },
+          { name: "totalSupplyShares", type: "uint128" },
+          { name: "totalBorrowAssets", type: "uint128" },
+          { name: "totalBorrowShares", type: "uint128" },
+          { name: "lastUpdate", type: "uint128" },
+          { name: "fee", type: "uint128" },
+        ],
+      },
+    ],
+    outputs: [{ type: "uint256" }],
+  },
+] as const;
+
+export const factoryAbi = [
+  {
+    type: "function",
+    name: "positionOf",
+    stateMutability: "view",
+    inputs: [{ name: "owner", type: "address" }, { name: "index", type: "uint96" }],
+    outputs: [{ type: "address" }],
+  },
+] as const;
+
 function morphoAddress(): Address {
   const m = MORPHO[env.chain as keyof typeof MORPHO];
   if (!m) throw new Error(`Morpho Blue not configured for chain "${env.chain}"`);
@@ -105,10 +152,12 @@ export type MarketState = {
   utilization: number;
   /** Unix seconds of the last interest accrual — totals are stale after this. */
   lastUpdate: bigint;
+  /** WAD-scaled protocol fee on borrow interest. */
+  fee: bigint;
 };
 
 export async function getMarketState(p: MarketParams): Promise<MarketState> {
-  const [supply, , borrow, borrowShares, lastUpdate] = await publicClient.readContract({
+  const [supply, , borrow, borrowShares, lastUpdate, fee] = await publicClient.readContract({
     address: morphoAddress(),
     abi: morphoAbi,
     functionName: "market",
@@ -121,6 +170,7 @@ export async function getMarketState(p: MarketParams): Promise<MarketState> {
     liquidity: supply - borrow,
     utilization: supply === 0n ? 0 : Number((borrow * WAD) / supply) / 1e18,
     lastUpdate,
+    fee,
   };
 }
 
@@ -172,4 +222,70 @@ export async function getPosition(p: MarketParams, user: Address): Promise<Posit
 /** Human-readable collateral price, e.g. cbBTC/USDC -> 118000. */
 export function formatPrice(price: bigint, collateralDecimals: number, loanDecimals: number): number {
   return Number(formatUnits(price, 36 + loanDecimals - collateralDecimals));
+}
+
+const SECONDS_PER_YEAR = 31_536_000;
+
+/**
+ * Borrow and supply rates as APY. The IRM returns a per-second rate, and Morpho compounds
+ * continuously, so APY is exp(ratePerSecond * year) - 1 rather than a simple multiply.
+ * Suppliers earn the borrow interest scaled by utilisation, minus the market fee.
+ */
+export async function getRates(p: MarketParams, state: MarketState) {
+  const ratePerSecond = await publicClient.readContract({
+    address: p.irm,
+    abi: irmAbi,
+    functionName: "borrowRateView",
+    args: [
+      p,
+      {
+        totalSupplyAssets: state.totalSupplyAssets,
+        totalSupplyShares: 0n,
+        totalBorrowAssets: state.totalBorrowAssets,
+        totalBorrowShares: state.totalBorrowShares,
+        lastUpdate: state.lastUpdate,
+        fee: state.fee,
+      },
+    ],
+  });
+
+  const borrowApy = Math.expm1((Number(ratePerSecond) / 1e18) * SECONDS_PER_YEAR);
+  const feeShare = Number(state.fee) / 1e18;
+  return { borrowApy, supplyApy: borrowApy * state.utilization * (1 - feeShare) };
+}
+
+/** Collateral price at which this position becomes liquidatable (HF = 1). */
+export function liquidationPrice(collateral: bigint, debt: bigint, lltv: bigint): bigint {
+  if (collateral === 0n || debt === 0n) return 0n;
+  return (debt * WAD * ORACLE_PRICE_SCALE) / (collateral * lltv);
+}
+
+/**
+ * Every position clone the owner has, by scanning factory indices.
+ * ponytail: linear scan of the first `limit` indices. Positions are created from index 0
+ * upward by the UI, so this finds them all; swap to an indexer only if users ever create
+ * sparse indices.
+ */
+export async function listPositions(factory: Address, owner: Address, limit = 8) {
+  const addresses = await Promise.all(
+    Array.from({ length: limit }, (_, i) =>
+      publicClient.readContract({
+        address: factory,
+        abi: factoryAbi,
+        functionName: "positionOf",
+        args: [owner, BigInt(i)],
+      }),
+    ),
+  );
+
+  const found: ({ index: number; address: Address; market: string } & Position)[] = [];
+  for (const [name, params] of Object.entries(MORPHO_MARKETS)) {
+    const states = await Promise.all(addresses.map((a) => getPosition(params, a)));
+    states.forEach((pos, i) => {
+      if (pos.collateral > 0n || pos.borrowAssets > 0n) {
+        found.push({ index: i, address: addresses[i]!, market: name, ...pos });
+      }
+    });
+  }
+  return found;
 }

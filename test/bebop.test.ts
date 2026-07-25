@@ -57,7 +57,7 @@ describe("bebop live", () => {
     expect(tx.data.startsWith("0x")).toBe(true);
   }, 20_000);
 
-  rfq("pmm quote is firm (no minimumAmount below amount)", async () => {
+  rfq("pmm quote is firm and needs no taker signature", async () => {
     const q = await quote({
       api: "pmm",
       chain: "base",
@@ -67,11 +67,47 @@ describe("bebop live", () => {
       takerAddress: TAKER,
       gasless: false,
     });
-    expect(q.status).toBe("Success");
-    expect(q.toSign).not.toBeNull();
+
+    // RFQ self-execution reports SIG_SUCCESS, not JAM's "Success".
+    expect(q.status).toBe("SIG_SUCCESS");
+
+    // THE load-bearing fact for our contract design: a self-executed RFQ order carries no
+    // taker signature, so msg.sender IS the taker's authorization. If this ever becomes
+    // non-empty, Position.sol cannot be the taker and the architecture must change.
+    expect(q.requiredSignatures).toEqual([]);
+
+    // Firm price, 0% slippage: minimumAmount == amount.
     const leg = q.buyTokens[USDC.address]!;
-    // RFQ is 0% slippage: you get `amount`, so minimum == amount when present.
-    if (leg.minimumAmount) expect(BigInt(leg.minimumAmount)).toBe(BigInt(leg.amount));
+    expect(BigInt(leg.minimumAmount!)).toBe(BigInt(leg.amount));
+
+    // Self-execution must give us swapSingle calldata aimed at BebopSettlement, which is
+    // also the approvalTarget for RFQ (unlike JAM, which uses a separate balance manager).
+    expect(q.tx).not.toBeNull();
+    expect(q.tx!.data.slice(0, 10)).toBe("0x4dcebcba"); // swapSingle
+    expect(q.tx!.to.toLowerCase()).toBe(q.approvalTarget.toLowerCase());
+    expect(q.onchainOrderType).toBe("SingleOrder");
+  }, 20_000);
+
+  rfq("pmm accepts a contract taker when skip_validation is set", async () => {
+    // A contract that holds no WETH. Without skip_validation Bebop pre-flights the taker's
+    // balance and allowance, which our Position cannot satisfy at quote time.
+    const contractTaker = "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb"; // Morpho, arbitrary contract
+    const q = await quote({
+      api: "pmm",
+      chain: "base",
+      sellTokens: USDC.address,
+      buyTokens: WETH.address,
+      sellAmounts: 1_000_000_000n, // 1000 USDC it does not have
+      takerAddress: contractTaker,
+      receiverAddress: contractTaker,
+      originAddress: TAKER,
+      gasless: false,
+      skipValidation: true,
+    });
+    expect(q.status).toBe("SIG_SUCCESS");
+    expect(q.taker.toLowerCase()).toBe(contractTaker.toLowerCase());
+    // Needed for full-close dust patching: a word index into the calldata.
+    expect(typeof q.partialFillOffset).toBe("number");
   }, 20_000);
 
   test("missing API key surfaces a BebopError, not a crash", async () => {
