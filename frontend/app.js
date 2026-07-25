@@ -84,9 +84,51 @@ async function ensureChain() {
 async function connect() {
   const [addr] = await eth("eth_requestAccounts");
   await ensureChain();
+  await onAccount(addr);
+}
+
+async function onAccount(addr) {
   account = addr;
   $("connect").textContent = short(addr);
-  await loadPositions();
+  $("faucet").hidden = !cfg.faucet;
+  await Promise.all([loadBalances(), loadPositions()]);
+}
+
+/**
+ * Read balances from the RPC the server uses, not from the wallet. MetaMask reports the
+ * native balance from its own indexer on recognised chains, so on a fork it shows 0 ETH
+ * however much the chain actually holds.
+ */
+async function loadBalances() {
+  if (!account) return;
+  const b = await (await fetch(`/api/balances?address=${account}`)).json();
+  if (b.error) return;
+  const badge = $("balanceBadge");
+  badge.hidden = false;
+  badge.textContent = `${num(Number(b.eth), 3)} ETH · ${nf(0, 0).format(Number(b.usdc))} USDC`;
+  badge.className = `badge ${Number(b.eth) > 0.01 ? "ok" : "bad"}`;
+}
+
+async function runFaucet() {
+  const btn = $("faucet");
+  btn.disabled = true;
+  btn.textContent = "Funding…";
+  try {
+    const res = await fetch("/api/faucet", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ address: account }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error);
+    await loadBalances();
+    msg($("formMsg"), `Funded: ${num(Number(body.eth), 3)} ETH, ${nf(0, 0).format(Number(body.usdc))} USDC. MetaMask may still show 0 ETH — it reads native balance from its own indexer, not your fork. The header badge is the real figure.`, "info");
+  } catch (e) {
+    msg($("formMsg"), e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Faucet";
+  }
 }
 
 /** Send a tx and wait for the receipt. Polling beats a socket for a handful of txs. */
@@ -311,7 +353,7 @@ async function runTx(tx, label, isOpen) {
     if (isOpen) {
       clearInterval(expiryTimer);
       $("expiryBadge").hidden = true;
-      await loadPositions();
+      await Promise.all([loadPositions(), loadBalances()]);
     } else {
       btn.remove();
     }
@@ -391,6 +433,7 @@ const guard = (fn) => async () => {
 };
 
 $("connect").onclick = guard(connect);
+$("faucet").onclick = runFaucet;
 $("getQuote").onclick = getQuote;
 $("refreshPos").onclick = loadPositions;
 $("market").onchange = syncMarket;
@@ -403,9 +446,6 @@ await loadConfig();
 // Reconnect silently if the wallet is already authorised for this origin.
 if (window.ethereum) {
   const [addr] = await eth("eth_accounts");
-  if (addr) {
-    account = addr;
-    $("connect").textContent = short(addr);
-    await loadPositions();
-  }
+  if (addr) await onAccount(addr); // already authorised for this origin
+
 }

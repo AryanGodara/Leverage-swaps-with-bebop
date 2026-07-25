@@ -130,6 +130,10 @@
   <span class="badge" id="chainBadge">…</span>
   <span class="badge" id="bebopBadge">…</span>
   <span class="badge" id="factoryBadge">…</span>
+  <!-- Fork-truth balances. MetaMask reads native balance from its own indexer on chain
+       8453 and shows 0 ETH against a fork, so this is the number to trust. -->
+  <span class="badge" id="balanceBadge" hidden></span>
+  <button class="small ghost" id="faucet" style="width:auto" hidden>Faucet</button>
   <button class="small ghost" id="connect" style="width:auto">Connect wallet</button>
 </header>
 
