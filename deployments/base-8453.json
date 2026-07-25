@@ -1,0 +1,19 @@
+{
+  "chainId": 8453,
+  "network": "base",
+  "deployedAtBlock": 49089863,
+  "txHash": "0x60ad0876e80176b4c452b6c3e9156d36ffc9f0ec5d2eff91d613ffca9a130ad9",
+  "contracts": {
+    "PositionFactory": "0x6b6907eB449f1bBa0c39687A09F46ca646e6a15A",
+    "Position": "0xb465ecA60CDA8A06D345623Ca4e7B10fDa96490f"
+  },
+  "constructorArgs": {
+    "morpho": "0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb",
+    "bebopRouter": "0xBeb0009ACa35087ce7cCF11637E24dd1Aad3bf2A",
+    "bebopSettlement": "0xbbbbbBB520d69a9775E85b458C58c648259FAD5F"
+  },
+  "abi": {
+    "PositionFactory": "deployments/abi/PositionFactory.json",
+    "Position": "deployments/abi/Position.json"
+  }
+}
