@@ -28,10 +28,13 @@ function die(msg: string): never {
   process.exit(1);
 }
 
-const key = process.env.PRIVATE_KEY as Hex | undefined;
-if (!key) die("PRIVATE_KEY not set in .env");
+/**
+ * anvil dev account #0. Hardcoded rather than read from .env on purpose: these scripts
+ * only ever touch the fork, and a real key in .env must never be spendable by a test.
+ */
+const KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as Hex;
 
-const account = privateKeyToAccount(key);
+const account = privateKeyToAccount(KEY);
 const transport = http(ANVIL);
 const pub = createPublicClient({ chain: base, transport });
 const wallet = createWalletClient({ account, chain: base, transport });
@@ -48,7 +51,7 @@ console.log(`order       ${equity} USDC @ ${leverage}x on ${market}\n`);
 const res = await fetch(`${API}/api/quote`, {
   method: "POST",
   headers: { "content-type": "application/json" },
-  body: JSON.stringify({ market, api: "pmm", equity, leverage, maxSlippage: 0.5, minHealthFactor: 1.05, owner }),
+  body: JSON.stringify({ network: "fork", market, api: "pmm", equity, leverage, maxSlippage: 0.5, minHealthFactor: 1.05, owner }),
 });
 const q = (await res.json()) as any;
 if (!res.ok) die(`POST /api/quote -> ${res.status}: ${q.error}`);
@@ -79,7 +82,7 @@ await sendTx(q.tx.execute, "open");
 
 // ---------------------------------------------------------------- 3. read back via the API
 
-const pos = (await (await fetch(`${API}/api/positions?owner=${owner}`)).json()) as any;
+const pos = (await (await fetch(`${API}/api/positions?owner=${owner}&network=fork`)).json()) as any;
 if (!pos.positions?.length) die("open succeeded but /api/positions returned nothing");
 
 console.log("\npositions (as the UI table sees them)");

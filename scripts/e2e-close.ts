@@ -24,10 +24,13 @@ function die(msg: string): never {
   process.exit(1);
 }
 
-const key = process.env.PRIVATE_KEY as Hex | undefined;
-if (!key) die("PRIVATE_KEY not set in .env");
+/**
+ * anvil dev account #0. Hardcoded rather than read from .env on purpose: these scripts
+ * only ever touch the fork, and a real key in .env must never be spendable by a test.
+ */
+const KEY = "0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80" as Hex;
 
-const account = privateKeyToAccount(key);
+const account = privateKeyToAccount(KEY);
 const pub = createPublicClient({ chain: base, transport: http(ANVIL) });
 const wallet = createWalletClient({ account, chain: base, transport: http(ANVIL) });
 const owner = account.address.toLowerCase();
@@ -35,7 +38,7 @@ const owner = account.address.toLowerCase();
 const usdcOf = () =>
   pub.readContract({ address: USDC, abi: erc20Abi, functionName: "balanceOf", args: [account.address] });
 const position = async () => {
-  const r = (await (await fetch(`${API}/api/positions?owner=${owner}`)).json()) as any;
+  const r = (await (await fetch(`${API}/api/positions?owner=${owner}&network=fork`)).json()) as any;
   return r.positions?.find((p: any) => p.market === MARKET) ?? null;
 };
 
@@ -63,7 +66,7 @@ for (const [mode, fraction] of [
   const res = await fetch(`${API}/api/quote`, {
     method: "POST",
     headers: { "content-type": "application/json" },
-    body: JSON.stringify({ mode, fraction, market: MARKET, api: "pmm", owner, maxSlippage: 0.5, equity: "0", leverage: 0 }),
+    body: JSON.stringify({ network: "fork", mode, fraction, market: MARKET, api: "pmm", owner, maxSlippage: 0.5, equity: "0", leverage: 0 }),
   });
   const q = (await res.json()) as any;
   if (!res.ok) die(`${mode} ${fraction}: ${q.error}`);

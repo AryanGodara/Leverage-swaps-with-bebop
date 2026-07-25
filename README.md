@@ -19,9 +19,15 @@ contracts/src/
   interfaces/IMorpho.sol
 contracts/test/  fork tests against live Base
 test/            bun tests — live API and live RPC, no mocks
+  chain.ts      the two networks, resolved per request
+  fork.ts       anvil lifecycle + fork factory deployment
+deployments/    committed mainnet addresses + ABIs
 scripts/
   abis.ts        forge artifacts -> typed viem ABIs + bytecode
+  deploy-mainnet.sh  deploy + verify on Base, records artifacts
   e2e-open.ts    real Bebop quote -> real leveraged open on an anvil fork
+  e2e-ui.ts      the browser's exact path, driven headlessly
+  e2e-close.ts   deleverage -> partial close -> full close, with invariants
 reference/       the original Python prototype
 ```
 
@@ -45,38 +51,41 @@ make build                 # forge build + regenerate typed ABIs
 bun run typecheck
 ```
 
-## Testing against a local fork
+## Networks
 
-One `RPC_URL` in `.env` (a keyed endpoint) is the single upstream: tests, forge fork
-tests, and anvil's fork source all read it. Only `dev-fork` and the local scripts
-override it to `http://127.0.0.1:8545`, so nothing else can accidentally read the fork.
+The app serves **both chains at once**. Pick one with the switch in the header.
+
+Network is a **per-request parameter**, not server state. A "current mode" global would
+let one browser tab flip another tab's chain mid-flow, and a quote fetched under one mode
+could execute under the other. Every request carries `network`, so a read is always
+attributable to a chain by looking at the call.
+
+| | Mainnet | Fork |
+|---|---|---|
+| RPC | `RPC_URL` (keyed, server-side only) | `http://127.0.0.1:8545` |
+| factory | `deployments/base-8453.json` | `.factory.local`, redeployed per fork |
+| faucet | none — real money | 10 ETH + 25k USDC per click |
+| anvil | — | started/stopped by the switch |
+
+Switching to **Fork** spawns anvil, waits for it, and deploys the factory — one click to a
+usable chain, ~2.5s. Switching to **Mainnet** sends SIGINT, so anvil dumps `--state` and
+your fork positions survive the next start.
 
 ```bash
-make anvil                        # forks Base from RPC_URL, chain id 8453
-make deploy-local                 # deploys PositionFactory, writes .factory.local
-make fund TO=0xYourWallet         # USDC + ETH on the fork, so Approve/Open can run
-make dev-fork                     # API + UI on http://localhost:3000, reading the fork
+make dev                          # both networks, http://localhost:3000
+make fund TO=0xYourWallet         # headless equivalent of the faucet button
+make fork-reset                   # wipe fork state and re-pin to the current block
 ```
 
-`make dev` is the same server against real Base (read-only preview). `make e2e` runs the
-whole open flow headless, no browser.
+The pinned fork block is not optional. Without it, restarting re-forks at the latest
+upstream block while loading saved state on top, and Morpho's adaptive IRM underflows on
+the inconsistency — every quote 400s.
 
-`make deploy-local` writes `.factory.local`, which the server reads per request, so
-re-forking needs no restart.
-
-**Point your wallet at the fork with chain id 8453, not a custom id.** The maker's EIP-712
-signature commits to `chainId`, so a different id makes `swapSingle` fail signature
-recovery. Add a network with RPC `http://127.0.0.1:8545` and chain id `8453`.
-
-The app switches the wallet for you (`wallet_switchEthereumChain`, falling back to
-`wallet_addEthereumChain`) using the EIP-3085 descriptor the server publishes at
-`/api/config`. The frontend holds no chain constants at all.
-
-Matching chain id is not sufficient on a fork, though: wallets ship Base 8453 pointed at
-the *public* RPC, so a switch can succeed while the wallet still talks to mainnet — and
-you'd sign real transactions against a factory that only exists locally. `ensureChain()`
-therefore compares the wallet's block height against the server's and refuses to continue
-if they diverge. Every wallet action funnels through it, so nothing can skip the check.
+Both networks use **chain id 8453**, which is required: the Bebop maker signs over
+`chainId`, so a custom id would fail signature recovery in `swapSingle`. They differ only
+in the RPC the wallet points at, which `ensureChain()` verifies by comparing the wallet's
+block height against the server's — matching chain id alone would let you sign real
+mainnet transactions while believing you were on the fork.
 
 ## Going on-chain
 

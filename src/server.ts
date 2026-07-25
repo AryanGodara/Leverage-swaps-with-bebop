@@ -7,7 +7,7 @@
  * window.ethereum only to sign and broadcast.
  */
 import { parseUnits, formatUnits, isAddress, getAddress, encodeFunctionData, erc20Abi, type Address, type Hex } from "viem";
-import { env, CHAINS, MORPHO, MORPHO_MARKETS, tokenAt, factoryAddress, type MarketName } from "./config";
+import { env, CHAINS, MORPHO, MORPHO_MARKETS, tokenAt, type MarketName } from "./config";
 import { quote, chains, secondsToExpiry, BebopError, type BebopApi, type BebopQuote } from "./bebop";
 import {
   getMarketState,
@@ -22,8 +22,9 @@ import {
   ORACLE_PRICE_SCALE,
   WAD,
 } from "./morpho";
-import { publicClient, isLocalFork } from "./client";
-import { fund, balances, faucetEnabled, FaucetDisabled } from "./faucet";
+import { clientFor, factoryFor, isFork, isNetworkId, deploymentRecord, rpcUrlFor, type NetworkId } from "./chain";
+import { fund, balances, FaucetDisabled } from "./faucet";
+import { startFork, stopFork, resetFork, forkStatus } from "./fork";
 import { PositionFactoryAbi } from "./abis.generated";
 
 /**
@@ -41,16 +42,22 @@ const VENUES = {
   },
 } as const satisfies Record<BebopApi, { router: Address; settlement: Address }>;
 
-/** EIP-3085 descriptor for `wallet_addEthereumChain` / `wallet_switchEthereumChain`. */
-function walletChainParams() {
+/**
+ * EIP-3085 descriptor for wallet_addEthereumChain / wallet_switchEthereumChain.
+ *
+ * Both networks share chain id 8453 — that is required, since the Bebop maker signs over
+ * chainId and a custom id would fail signature recovery. They differ only in the RPC the
+ * wallet should be pointed at, which is what the UI has to get right when you switch.
+ */
+function walletChainParams(net: NetworkId) {
   const chainId = CHAINS[env.chain].id;
   return {
     chainId: `0x${chainId.toString(16)}`,
-    chainName: isLocalFork ? `${CHAINS[env.chain].name} (local fork)` : CHAINS[env.chain].name,
+    chainName: isFork(net) ? `${CHAINS[env.chain].name} (local fork)` : CHAINS[env.chain].name,
     nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-    // Public URL off a fork: env.rpcUrl carries our API key and must not reach the browser.
-    rpcUrls: [isLocalFork ? env.rpcUrl : "https://mainnet.base.org"],
-    blockExplorerUrls: isLocalFork ? [] : ["https://basescan.org"],
+    // Never env.rpcUrl off the fork: it carries our API key and must not reach the browser.
+    rpcUrls: [isFork(net) ? rpcUrlFor("fork") : "https://mainnet.base.org"],
+    blockExplorerUrls: isFork(net) ? [] : ["https://basescan.org"],
   };
 }
 
@@ -67,8 +74,8 @@ function walletChainParams() {
  */
 const GAS_LIMIT = { approve: 80_000n, execute: 1_200_000n } as const; // measured: 55k / 435k-620k
 
-async function gasFields(kind: keyof typeof GAS_LIMIT) {
-  const block = await publicClient.getBlock();
+async function gasFields(net: NetworkId, kind: keyof typeof GAS_LIMIT) {
+  const block = await clientFor(net).getBlock();
   const base = block.baseFeePerGas ?? 0n;
   const priority = 1_000_000n; // 0.001 gwei; Base blocks are not contested
   return {
@@ -80,8 +87,8 @@ async function gasFields(kind: keyof typeof GAS_LIMIT) {
 }
 
 /** `cast` one-liners so a position can be verified straight off the chain. */
-function verifyCommands(morpho: Address, id: Hex, position: Address, oracle: Address) {
-  const rpc = isLocalFork ? env.rpcUrl : "$RPC_URL";
+function verifyCommands(net: NetworkId, morpho: Address, id: Hex, position: Address, oracle: Address) {
+  const rpc = isFork(net) ? rpcUrlFor("fork") : "$RPC_URL";
   const at = (sig: string, target: Address, args = "") => `cast call ${target} "${sig}" ${args}--rpc-url ${rpc}`;
   return [
     { label: "position (supplyShares, borrowShares, collateral)",
@@ -98,6 +105,7 @@ function verifyCommands(morpho: Address, id: Hex, position: Address, oracle: Add
 }
 
 type QuoteBody = {
+  network?: NetworkId;
   mode?: "open" | "close" | "deleverage";
   market: MarketName;
   api: BebopApi;
@@ -114,6 +122,7 @@ type QuoteBody = {
 
 /** Resolve the caller's position address and everything both modes need to read. */
 async function context(b: QuoteBody) {
+  const net: NetworkId = isNetworkId(b.network) ? b.network : "mainnet";
   const params = MORPHO_MARKETS[b.market];
   if (!params) throw new Error(`unknown market "${b.market}"`);
   if (!isAddress(b.owner)) throw new Error("connect a wallet first");
@@ -122,18 +131,24 @@ async function context(b: QuoteBody) {
   // origin_address with `InvalidApiRequest: Origin address not checksummed`.
   const owner = getAddress(b.owner);
 
-  const factory = factoryAddress();
+  // Check liveness before any read: otherwise a stopped fork surfaces as a wall of viem
+  // connection detail instead of the one fact that matters.
+  if (isFork(net) && !(await forkStatus()).running) {
+    throw new Error("the local fork is not running — switch to Fork in the header to start it");
+  }
+
+  const factory = factoryFor(net);
   if (!factory) {
     throw new Error(
-      isLocalFork
-        ? "no PositionFactory on this fork — run `make deploy-local`"
-        : "no PositionFactory on Base — run `make deploy CONFIRM=yes`, then set FACTORY_ADDRESS in .env and restart",
+      isFork(net)
+        ? "no PositionFactory on the fork — restart the fork from the network switch"
+        : "no PositionFactory on Base — run `make deploy CONFIRM=yes`",
     );
   }
 
   const index = BigInt(b.index ?? 0);
   // The maker signs over taker_address, so the position address must be known first.
-  const position = await publicClient.readContract({
+  const position = await clientFor(net).readContract({
     address: factory,
     abi: factoryAbi,
     functionName: "positionOf",
@@ -141,12 +156,13 @@ async function context(b: QuoteBody) {
   });
 
   const [price, state, existing] = await Promise.all([
-    getOraclePrice(params),
-    getMarketState(params),
-    getPosition(params, position),
+    getOraclePrice(net, params),
+    getMarketState(net, params),
+    getPosition(net, params, position),
   ]);
 
   return {
+    net,
     params,
     owner,
     factory,
@@ -155,7 +171,7 @@ async function context(b: QuoteBody) {
     price,
     state,
     existing,
-    rates: await getRates(params, state),
+    rates: await getRates(net, params, state),
     collateral: tokenAt(params.collateralToken),
     loan: tokenAt(params.loanToken),
     lltv: Number(params.lltv) / 1e18,
@@ -356,7 +372,7 @@ async function priceClose(b: QuoteBody) {
           functionName: "execute",
           args: [c.index, action, { target: q.tx!.to, approvalTarget: q.approvalTarget, data: q.tx!.data }],
         }),
-        ...(await gasFields("execute")),
+        ...(await gasFields(c.net, "execute")),
       },
     },
   };
@@ -436,7 +452,7 @@ async function priceOrder(b: QuoteBody) {
     minOut,
   };
 
-  const allowance = await publicClient.readContract({
+  const allowance = await clientFor(c.net).readContract({
     address: params.loanToken,
     abi: erc20Abi,
     functionName: "allowance",
@@ -513,7 +529,7 @@ async function priceOrder(b: QuoteBody) {
                 functionName: "approve",
                 args: [position, equity],
               }),
-              ...(await gasFields("approve")),
+              ...(await gasFields(c.net, "approve")),
             },
       execute: {
         to: factory,
@@ -522,7 +538,7 @@ async function priceOrder(b: QuoteBody) {
           functionName: "execute",
           args: [index, action, { target: q.tx.to, approvalTarget: q.approvalTarget, data: q.tx.data }],
         }),
-        ...(await gasFields("execute")),
+        ...(await gasFields(c.net, "execute")),
       },
     },
   };
@@ -558,32 +574,52 @@ const server = Bun.serve({
     "/app.js": () =>
       new Response(Bun.file(ui("app.js")), { headers: { "content-type": "text/javascript; charset=utf-8" } }),
 
+    /**
+     * Describes BOTH networks in one response, so the UI can render the switch without a
+     * round trip per mode. Only the fork's liveness is dynamic.
+     */
     "/api/config": async () => {
-      const factory = factoryAddress();
-      let blockNumber: string | null = null;
-      try {
-        blockNumber = (await publicClient.getBlockNumber()).toString();
-      } catch {
-        /* RPC down — the UI shows this as disconnected */
-      }
+      const head = async (net: NetworkId) => {
+        try {
+          return (await clientFor(net).getBlockNumber()).toString();
+        } catch {
+          return null; // mainnet: RPC down. fork: anvil not running.
+        }
+      };
+      const [mainnetBlock, fork] = await Promise.all([head("mainnet"), forkStatus()]);
+
       return json({
         chain: env.chain,
-        isLocalFork,
-        blockNumber,
-        factory,
-        /**
-         * EIP-3085 params, passed verbatim to wallet_addEthereumChain. The server is the
-         * single source of truth for which network the app is on — the frontend holds no
-         * chain constants at all.
-         *
-         * rpcUrls NEVER contains env.rpcUrl off a fork: that's our keyed endpoint and the
-         * browser must not see the key. Wallets use a public Base RPC instead.
-         */
-        wallet: walletChainParams(),
-        morpho: MORPHO[env.chain as keyof typeof MORPHO] ?? null,
-        faucet: faucetEnabled(),
         hasApiKey: env.bebopSourceAuth.length > 0,
         bebopSource: env.bebopSource || null,
+        morpho: MORPHO[env.chain as keyof typeof MORPHO] ?? null,
+        deployment: deploymentRecord(),
+        networks: {
+          mainnet: {
+            id: "mainnet",
+            label: "Base mainnet",
+            live: mainnetBlock !== null,
+            blockNumber: mainnetBlock,
+            factory: factoryFor("mainnet"),
+            faucet: false, // real money; there is no faucet by construction
+            explorer: "https://basescan.org",
+            // EIP-3085, passed verbatim to wallet_addEthereumChain. rpcUrls never carries
+            // env.rpcUrl here — that's our keyed endpoint and must not reach the browser.
+            wallet: walletChainParams("mainnet"),
+          },
+          fork: {
+            id: "fork",
+            label: "Local fork",
+            live: fork.running,
+            blockNumber: fork.blockNumber,
+            factory: fork.factory,
+            faucet: fork.running,
+            explorer: null,
+            pinnedBlock: fork.pinnedBlock,
+            rpcUrl: fork.rpcUrl,
+            wallet: walletChainParams("fork"),
+          },
+        },
         markets: Object.entries(MORPHO_MARKETS).map(([name, p]) => ({
           name,
           lltv: Number(p.lltv) / 1e18,
@@ -592,6 +628,22 @@ const server = Bun.serve({
           loan: tokenAt(p.loanToken).symbol,
         })),
       });
+    },
+
+    /** Fork lifecycle. Start deploys the factory too, so one click gets a usable chain. */
+    "/api/fork": {
+      GET: async () => json(await forkStatus()),
+      POST: async (req) => {
+        try {
+          const { action } = (await req.json()) as { action: "start" | "stop" | "reset" };
+          if (action === "start") return json(await startFork());
+          if (action === "stop") return json(await stopFork());
+          if (action === "reset") return json(await resetFork());
+          throw new Error(`unknown action "${action}"`);
+        } catch (e) {
+          return fail(e);
+        }
+      },
     },
 
     "/api/chains": async () => {
@@ -618,9 +670,13 @@ const server = Bun.serve({
      */
     "/api/balances": async (req) => {
       try {
-        const raw = new URL(req.url).searchParams.get("address");
+        const u = new URL(req.url);
+        const raw = u.searchParams.get("address");
+        const net = u.searchParams.get("network");
         if (!raw || !isAddress(raw)) throw new Error("address query param must be an address");
-        return json({ address: getAddress(raw), ...(await balances(getAddress(raw))) });
+        if (!isNetworkId(net)) throw new Error("network query param must be mainnet or fork");
+        if (isFork(net) && !(await forkStatus()).running) throw new Error("the local fork is not running");
+        return json({ address: getAddress(raw), network: net, ...(await balances(net, getAddress(raw))) });
       } catch (e) {
         return fail(e);
       }
@@ -642,20 +698,23 @@ const server = Bun.serve({
 
     "/api/positions": async (req) => {
       try {
-        const raw = new URL(req.url).searchParams.get("owner");
+        const u = new URL(req.url);
+        const raw = u.searchParams.get("owner");
+        const net = u.searchParams.get("network");
         if (!raw || !isAddress(raw)) throw new Error("owner query param must be an address");
+        if (!isNetworkId(net)) throw new Error("network query param must be mainnet or fork");
         const owner = getAddress(raw); // wallets hand us lowercase
-        const factory = factoryAddress();
-        if (!factory) throw new Error(isLocalFork ? "no PositionFactory on this fork — run `make deploy-local`" : "no PositionFactory on Base — see `make deploy`");
+        const factory = isFork(net) && !(await forkStatus()).running ? null : factoryFor(net);
+        if (!factory) return json({ owner, network: net, factory: null, positions: [] });
 
         const morphoAddress = MORPHO[env.chain as keyof typeof MORPHO]!.morpho;
-        const positions = await listPositions(factory, owner);
+        const positions = await listPositions(net, factory, owner);
         const enriched = await Promise.all(
           positions.map(async (p) => {
             const params = MORPHO_MARKETS[p.market as MarketName]!;
             const collateral = tokenAt(params.collateralToken);
             const loan = tokenAt(params.loanToken);
-            const price = await getOraclePrice(params);
+            const price = await getOraclePrice(net, params);
             const value = (p.collateral * price) / ORACLE_PRICE_SCALE;
             const equity = value > p.borrowAssets ? value - p.borrowAssets : 0n;
             return {
@@ -679,11 +738,11 @@ const server = Bun.serve({
                 loan.decimals,
               ),
               // keccak stays server-side; the browser has no crypto lib and needs none.
-              verify: verifyCommands(morphoAddress, marketId(params), p.address, params.oracle),
+              verify: verifyCommands(net, morphoAddress, marketId(params), p.address, params.oracle),
             };
           }),
         );
-        return json({ owner, factory, positions: enriched });
+        return json({ owner, network: net, factory, positions: enriched });
       } catch (e) {
         return fail(e);
       }
@@ -693,8 +752,8 @@ const server = Bun.serve({
 });
 
 console.log(
-  `bebop-base-infra  http://localhost:${server.port}` +
-    `  chain=${env.chain}${isLocalFork ? " (local fork)" : ""}` +
-    `  bebop=${env.bebopSourceAuth ? env.bebopSource || "authed" : "no key"}` +
-    `  factory=${factoryAddress() ?? "not deployed"}`,
+  `bebop-base-infra  http://localhost:${server.port}\n` +
+    `  mainnet  factory=${factoryFor("mainnet") ?? "not deployed"}\n` +
+    `  fork     started from the UI (${rpcUrlFor("fork")})\n` +
+    `  bebop    ${env.bebopSourceAuth ? env.bebopSource || "authed" : "NO KEY"}`,
 );

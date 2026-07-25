@@ -8,7 +8,7 @@
 import { keccak256, encodeAbiParameters, formatUnits, type Address, type Hex } from "viem";
 import { MORPHO, MORPHO_MARKETS, env, type MarketParams, type MarketName } from "./config";
 export type { MarketName };
-import { publicClient } from "./client";
+import { clientFor, type NetworkId } from "./chain";
 
 export const ORACLE_PRICE_SCALE = 10n ** 36n;
 export const WAD = 10n ** 18n;
@@ -156,8 +156,8 @@ export type MarketState = {
   fee: bigint;
 };
 
-export async function getMarketState(p: MarketParams): Promise<MarketState> {
-  const [supply, , borrow, borrowShares, lastUpdate, fee] = await publicClient.readContract({
+export async function getMarketState(net: NetworkId, p: MarketParams): Promise<MarketState> {
+  const [supply, , borrow, borrowShares, lastUpdate, fee] = await clientFor(net).readContract({
     address: morphoAddress(),
     abi: morphoAbi,
     functionName: "market",
@@ -175,8 +175,8 @@ export async function getMarketState(p: MarketParams): Promise<MarketState> {
 }
 
 /** Collateral price in loan-token units, scaled by 1e36 (absorbs the decimals gap). */
-export async function getOraclePrice(p: MarketParams): Promise<bigint> {
-  return publicClient.readContract({ address: p.oracle, abi: morphoOracleAbi, functionName: "price" });
+export async function getOraclePrice(net: NetworkId, p: MarketParams): Promise<bigint> {
+  return clientFor(net).readContract({ address: p.oracle, abi: morphoOracleAbi, functionName: "price" });
 }
 
 export type Position = {
@@ -194,13 +194,13 @@ export type Position = {
   maxBorrow: bigint;
 };
 
-export async function getPosition(p: MarketParams, user: Address): Promise<Position> {
+export async function getPosition(net: NetworkId, p: MarketParams, user: Address): Promise<Position> {
   const id = marketId(p);
   // One tick, so multicall batching folds all three into a single eth_call.
   const [[, borrowShares, collateral], state, price] = await Promise.all([
-    publicClient.readContract({ address: morphoAddress(), abi: morphoAbi, functionName: "position", args: [id, user] }),
-    getMarketState(p),
-    getOraclePrice(p),
+    clientFor(net).readContract({ address: morphoAddress(), abi: morphoAbi, functionName: "position", args: [id, user] }),
+    getMarketState(net, p),
+    getOraclePrice(net, p),
   ]);
 
   const borrowAssets = sharesToAssetsUp(borrowShares, state.totalBorrowAssets, state.totalBorrowShares);
@@ -231,8 +231,8 @@ const SECONDS_PER_YEAR = 31_536_000;
  * continuously, so APY is exp(ratePerSecond * year) - 1 rather than a simple multiply.
  * Suppliers earn the borrow interest scaled by utilisation, minus the market fee.
  */
-export async function getRates(p: MarketParams, state: MarketState) {
-  const ratePerSecond = await publicClient.readContract({
+export async function getRates(net: NetworkId, p: MarketParams, state: MarketState) {
+  const ratePerSecond = await clientFor(net).readContract({
     address: p.irm,
     abi: irmAbi,
     functionName: "borrowRateView",
@@ -266,10 +266,10 @@ export function liquidationPrice(collateral: bigint, debt: bigint, lltv: bigint)
  * upward by the UI, so this finds them all; swap to an indexer only if users ever create
  * sparse indices.
  */
-export async function listPositions(factory: Address, owner: Address, limit = 8) {
+export async function listPositions(net: NetworkId, factory: Address, owner: Address, limit = 8) {
   const addresses = await Promise.all(
     Array.from({ length: limit }, (_, i) =>
-      publicClient.readContract({
+      clientFor(net).readContract({
         address: factory,
         abi: factoryAbi,
         functionName: "positionOf",
@@ -280,7 +280,7 @@ export async function listPositions(factory: Address, owner: Address, limit = 8)
 
   const found: ({ index: number; address: Address; market: string } & Position)[] = [];
   for (const [name, params] of Object.entries(MORPHO_MARKETS)) {
-    const states = await Promise.all(addresses.map((a) => getPosition(params, a)));
+    const states = await Promise.all(addresses.map((a) => getPosition(net, params, a)));
     states.forEach((pos, i) => {
       if (pos.collateral > 0n || pos.borrowAssets > 0n) {
         found.push({ index: i, address: addresses[i]!, market: name, ...pos });

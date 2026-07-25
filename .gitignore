@@ -28,3 +28,6 @@ __pycache__/
 
 # deployment records are committed; per-contract ABIs are generated
 deployments/abi/
+
+# pid of the anvil the server spawned
+.anvil.pid

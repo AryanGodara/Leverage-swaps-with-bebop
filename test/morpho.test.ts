@@ -9,7 +9,7 @@ import {
   morphoAbi,
 } from "../src/morpho";
 import { MORPHO, MORPHO_MARKETS, type MarketName } from "../src/config";
-import { publicClient } from "../src/client";
+import { clientFor } from "../src/chain";
 import type { Hex } from "viem";
 
 // From api.morpho.org at scaffold time. If our MarketParams are wrong, the derived
@@ -28,7 +28,7 @@ describe("morpho market identity", () => {
 
   test.each(names)("%s params round-trip through idToMarketParams onchain", async (name) => {
     const p = MORPHO_MARKETS[name];
-    const [loanToken, collateralToken, oracle, irm, lltv] = await publicClient.readContract({
+    const [loanToken, collateralToken, oracle, irm, lltv] = await clientFor("mainnet").readContract({
       address: MORPHO.base.morpho,
       abi: morphoAbi,
       functionName: "idToMarketParams",
@@ -45,7 +45,7 @@ describe("morpho market identity", () => {
 
 describe("morpho market reads (live Base)", () => {
   test.each(names)("%s has real liquidity and sane utilization", async (name) => {
-    const s = await getMarketState(MORPHO_MARKETS[name]);
+    const s = await getMarketState("mainnet", MORPHO_MARKETS[name]);
     expect(s.totalSupplyAssets).toBeGreaterThan(0n);
     expect(s.totalBorrowAssets).toBeLessThanOrEqual(s.totalSupplyAssets);
     expect(s.utilization).toBeGreaterThan(0);
@@ -54,7 +54,7 @@ describe("morpho market reads (live Base)", () => {
   }, 20_000);
 
   test("WETH/USDC oracle price agrees with Aave's oracle", async () => {
-    const price = await getOraclePrice(MORPHO_MARKETS["WETH/USDC"]);
+    const price = await getOraclePrice("mainnet", MORPHO_MARKETS["WETH/USDC"]);
     // WETH 18 decimals, USDC 6 -> scale is 10^(36+6-18)
     const ethUsdc = formatPrice(price, 18, 6);
     expect(ethUsdc).toBeGreaterThan(100);
@@ -67,14 +67,14 @@ describe("morpho market reads (live Base)", () => {
   }, 20_000);
 
   test("cbBTC/USDC price is in BTC territory (decimals gap handled)", async () => {
-    const price = await getOraclePrice(MORPHO_MARKETS["cbBTC/USDC"]);
+    const price = await getOraclePrice("mainnet", MORPHO_MARKETS["cbBTC/USDC"]);
     const btcUsdc = formatPrice(price, 8, 6); // cbBTC has 8 decimals
     expect(btcUsdc).toBeGreaterThan(10_000);
     expect(btcUsdc).toBeLessThan(1_000_000);
   }, 20_000);
 
   test("empty position reports zero debt and infinite health", async () => {
-    const pos = await getPosition(MORPHO_MARKETS["WETH/USDC"], "0x000000000000000000000000000000000000bEEF");
+    const pos = await getPosition("mainnet", MORPHO_MARKETS["WETH/USDC"], "0x000000000000000000000000000000000000bEEF");
     expect(pos.collateral).toBe(0n);
     expect(pos.borrowAssets).toBe(0n);
     expect(pos.healthFactor).toBe(Infinity);

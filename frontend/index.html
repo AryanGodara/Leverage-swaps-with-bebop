@@ -106,6 +106,17 @@
   tr:last-child td { border-bottom: 0; }
   .mono-dim { color: var(--faint); font-size: .72rem; }
 
+  .seg { display: inline-flex; border: 1px solid var(--line); border-radius: 99px; overflow: hidden; }
+  .seg button {
+    width: auto; padding: .25rem .75rem; font-size: .75rem; font-weight: 500;
+    background: transparent; color: var(--dim); border: 0; border-radius: 0;
+  }
+  .seg button.on { background: var(--accent); color: #fff; font-weight: 600; }
+  .seg button:disabled { opacity: .5; cursor: wait; }
+
+  /* A disabled control should read as unavailable, not broken. */
+  #faucet[disabled] { opacity: .35; }
+
   .nowrap { white-space: nowrap; }
   .nowrap button + button { margin-left: .35rem; }
   .manage {
@@ -137,6 +148,10 @@
 <header>
   <h1>bebop <span>×</span> morpho <span>— leveraged positions</span></h1>
   <div class="spacer"></div>
+  <!-- Network is sent with every request; the server holds no "current mode". -->
+  <div class="seg" id="networkSwitch">
+    <button data-net="mainnet" class="on">Mainnet</button><button data-net="fork">Fork</button>
+  </div>
   <span class="badge" id="chainBadge">…</span>
   <span class="badge" id="bebopBadge">…</span>
   <span class="badge" id="factoryBadge">…</span>

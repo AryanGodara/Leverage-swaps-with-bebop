@@ -8,7 +8,7 @@
  */
 import { formatUnits, type Address } from "viem";
 import { AAVE, env } from "./config";
-import { publicClient } from "./client";
+import { clientFor } from "./chain";
 
 export const poolAbi = [
   {
@@ -60,7 +60,7 @@ export type AccountData = {
 };
 
 export async function getAccountData(user: Address): Promise<AccountData> {
-  const [collateral, debt, available, threshold, ltv, hf] = await publicClient.readContract({
+  const [collateral, debt, available, threshold, ltv, hf] = await clientFor("mainnet").readContract({
     address: addrs().pool,
     abi: poolAbi,
     functionName: "getUserAccountData",
@@ -79,7 +79,7 @@ export async function getAccountData(user: Address): Promise<AccountData> {
 
 /** USD price, 8 decimals, from Aave's own oracle — the number liquidations use. */
 export async function getAssetPriceUsd(asset: Address): Promise<number> {
-  const p = await publicClient.readContract({
+  const p = await clientFor("mainnet").readContract({
     address: addrs().oracle,
     abi: oracleAbi,
     functionName: "getAssetPrice",

@@ -27,7 +27,8 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { PositionFactoryAbi, PositionFactoryBytecode } from "../src/abis.generated";
-import { MORPHO, MORPHO_MARKETS, tokenAt, env, factoryAddress } from "../src/config";
+import { MORPHO, MORPHO_MARKETS, tokenAt, env } from "../src/config";
+import { factoryFor } from "../src/chain";
 import { quote, minOut, secondsToExpiry, type BebopApi } from "../src/bebop";
 import { marketId, ORACLE_PRICE_SCALE, morphoAbi, morphoOracleAbi } from "../src/morpho";
 
@@ -101,7 +102,7 @@ console.log(`equity      ${equityHuman} ${loan.symbol}   leverage ${leverage}x  
 
 // Reuse the factory `make deploy-local` deployed, so positions opened here show up in the
 // UI. Its allow-list is the RFQ venue pair, so --api jam still needs its own deployment.
-const existing = api === "pmm" ? factoryAddress() : null;
+const existing = api === "pmm" ? factoryFor("fork") : null;
 let factory: Address;
 if (existing && (await pub.getCode({ address: existing }))) {
   factory = existing;

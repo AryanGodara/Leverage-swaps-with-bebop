@@ -1,6 +1,6 @@
 import { expect, test, describe } from "bun:test";
 import { getAccountData, getAssetPriceUsd, addressesProviderAbi } from "../src/aave";
-import { publicClient } from "../src/client";
+import { clientFor } from "../src/chain";
 import { projectLeverage } from "../src/leverage";
 import { AAVE, TOKENS } from "../src/config";
 
@@ -9,12 +9,12 @@ const { WETH, USDC } = TOKENS.base;
 describe("aave reads (live Base)", () => {
   test("configured pool matches Aave's own registry", async () => {
     const [pool, oracle] = await Promise.all([
-      publicClient.readContract({
+      clientFor("mainnet").readContract({
         address: AAVE.base.addressesProvider,
         abi: addressesProviderAbi,
         functionName: "getPool",
       }),
-      publicClient.readContract({
+      clientFor("mainnet").readContract({
         address: AAVE.base.addressesProvider,
         abi: addressesProviderAbi,
         functionName: "getPriceOracle",

@@ -30,12 +30,12 @@ test:
 	cd contracts && forge test
 
 # ---------------------------------------------------------------- local testing
-# Three terminals: `make anvil`, then `make deploy-local`, then `make dev`.
+# Normally you just run `make dev` and flip the switch in the UI.
 
-# One RPC_URL in .env (keyed endpoint) is the single upstream. `dev-fork` is the only
-# thing that points at anvil, so tests and scripts keep reading real Base.
-.PHONY: anvil fork-reset deploy deploy-local build backend frontend dev dev-fork fund e2e e2e-ui e2e-close
-FORK_RPC := http://127.0.0.1:8545
+# RPC_URL in .env is always the real Base endpoint. The fork always lives at
+# 127.0.0.1:8545 and is normally started from the UI's network switch; the targets below
+# are the headless equivalents.
+.PHONY: anvil fork-reset deploy deploy-local build backend frontend dev fund e2e e2e-ui e2e-close
 
 # --state loads .anvil-state.json on start and dumps it on SIGINT, so Ctrl-C keeps the
 # deployed factory, your positions and your balances across restarts.
@@ -54,7 +54,7 @@ anvil:
 ## Throw away fork state and re-pin to the current block.
 fork-reset:
 	rm -f .anvil-state.json .anvil-block .factory.local
-	@echo "fork state cleared; run 'make anvil' then 'make deploy-local'"
+	@echo "fork state cleared; restart the fork from the UI to re-pin"
 
 ## Compile contracts and regenerate the typed ABIs the backend and scripts import.
 build:
@@ -63,7 +63,7 @@ build:
 
 ## Deploy PositionFactory to the fork and write .factory.local (the server reads it live).
 deploy-local: build
-	RPC_URL=$(FORK_RPC) bun scripts/deploy.ts
+	bun scripts/deploy-local.ts
 
 ## Deploy to REAL Base with real funds. Gated so it cannot happen by tab-completion.
 ## Deploys + verifies BOTH contracts and writes deployments/base-8453.json.
@@ -80,7 +80,7 @@ deploy: build
 	  exit 1; }
 	@bash scripts/deploy-mainnet.sh
 
-## API + UI on one port, reading whatever RPC_URL points at (real Base by default).
+## API + UI on one port. Serves BOTH networks: pick mainnet or fork in the header.
 #
 # --watch, not --hot. --hot swaps modules in place and keeps live state, which for this
 # server means the 1 RPS queue and the viem client survive a reload; after a few edits the
@@ -88,21 +88,17 @@ deploy: build
 backend dev:
 	bun --watch src/server.ts
 
-## Same, but reading the local anvil fork. Use this one for fork testing.
-dev-fork:
-	RPC_URL=$(FORK_RPC) bun --watch src/server.ts
-
 ## Send USDC + ETH to an address on the fork. Fork only; there is no mainnet faucet.
 ##   make fund TO=0xYourWallet [AMOUNT=25000]
 fund:
-	RPC_URL=$(FORK_RPC) bun scripts/fund-local.ts $(TO) $(or $(AMOUNT),25000)
+	bun scripts/fund-local.ts $(TO) $(or $(AMOUNT),25000)
 
 frontend:
 	@echo "The frontend has no build step. It is served by the backend at http://localhost:$${PORT:-3000}/ — run 'make dev' or 'make dev-fork'."
 
 ## Real Bebop quote executed against the fork, no browser involved.
 e2e: build
-	RPC_URL=$(FORK_RPC) bun scripts/e2e-open.ts --api pmm --leverage 3 --equity 1000
+	bun scripts/e2e-open.ts --api pmm --leverage 3 --equity 1000
 
 ## Same trip the browser takes: POST /api/quote, then broadcast the calldata the server
 ## returns. Needs `make dev-fork` running. Catches server bugs e2e can't.

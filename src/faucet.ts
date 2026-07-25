@@ -16,8 +16,11 @@
  *   ERC-20s go through balanceOf and do show up, so USDC stays a real transfer.
  */
 import { formatUnits, parseEther, parseUnits, encodeFunctionData, erc20Abi, type Address, type Hex } from "viem";
-import { TOKENS, env } from "./config";
-import { publicClient, isLocalFork } from "./client";
+import { TOKENS } from "./config";
+import { clientFor, type NetworkId } from "./chain";
+
+// The faucet only ever touches the fork; mainnet has no faucet by construction.
+const fork = () => clientFor("fork");
 
 /** Aave's aUSDC on Base, ~21M USDC. Deliberately not Morpho: never drain the protocol
  *  under test just to fund a wallet. */
@@ -25,15 +28,15 @@ const USDC_SOURCE = "0x4e65fE4DbA92790696d040ac24Aa414708F5c0AB" as Address;
 
 export class FaucetDisabled extends Error {
   constructor() {
-    super("faucet is only available against a local fork");
+    super("the local fork is not running — start it from the network switch");
     this.name = "FaucetDisabled";
   }
 }
 
-const rpc = (method: string, params: unknown[]) => publicClient.request({ method, params } as never);
+const rpc = (method: string, params: unknown[]) => fork().request({ method, params } as never);
 
 async function mined(hash: Hex, label: string) {
-  const r = await publicClient.waitForTransactionReceipt({ hash });
+  const r = await fork().waitForTransactionReceipt({ hash });
   if (r.status !== "success") throw new Error(`${label} reverted`);
   return hash;
 }
@@ -50,7 +53,10 @@ export type FaucetResult = {
  * so clicking twice doesn't pile on.
  */
 export async function fund(to: Address, usdc = "25000", eth = "10"): Promise<FaucetResult> {
-  if (!isLocalFork) throw new FaucetDisabled();
+  // anvil-only RPC methods; if the fork isn't up this fails fast with a clear message.
+  await fork().getChainId().catch(() => {
+    throw new FaucetDisabled();
+  });
 
   const token = TOKENS.base.USDC;
   const wantEth = parseEther(eth);
@@ -58,10 +64,10 @@ export async function fund(to: Address, usdc = "25000", eth = "10"): Promise<Fau
   const txs: FaucetResult["txs"] = {};
 
   // Top up to `eth` rather than adding to it, since setBalance sets an absolute value.
-  const haveEth = await publicClient.getBalance({ address: to });
+  const haveEth = await fork().getBalance({ address: to });
   if (haveEth < wantEth) await rpc("anvil_setBalance", [to, `0x${wantEth.toString(16)}`]);
 
-  const haveUsdc = await publicClient.readContract({
+  const haveUsdc = await fork().readContract({
     address: token.address,
     abi: erc20Abi,
     functionName: "balanceOf",
@@ -88,7 +94,7 @@ export async function fund(to: Address, usdc = "25000", eth = "10"): Promise<Fau
     await rpc("anvil_stopImpersonatingAccount", [USDC_SOURCE]);
   }
 
-  return { address: to, ...(await balances(to)), txs };
+  return { address: to, ...(await balances("fork", to)), txs };
 }
 
 /**
@@ -97,13 +103,12 @@ export async function fund(to: Address, usdc = "25000", eth = "10"): Promise<Fau
  * it reports 0 ETH on a fork no matter what the chain actually holds. ERC-20s use
  * balanceOf via eth_call and do show up.
  */
-export async function balances(address: Address) {
+export async function balances(net: NetworkId, address: Address) {
   const token = TOKENS.base.USDC;
+  const c = clientFor(net);
   const [wei, units] = await Promise.all([
-    publicClient.getBalance({ address }),
-    publicClient.readContract({ address: token.address, abi: erc20Abi, functionName: "balanceOf", args: [address] }),
+    c.getBalance({ address }),
+    c.readContract({ address: token.address, abi: erc20Abi, functionName: "balanceOf", args: [address] }),
   ]);
   return { eth: formatUnits(wei, 18), usdc: formatUnits(units, token.decimals) };
 }
-
-export const faucetEnabled = () => isLocalFork && env.chain === "base";

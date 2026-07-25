@@ -1,6 +1,5 @@
 import { base, mainnet, arbitrum, optimism, polygon, bsc, avalanche } from "viem/chains";
 import { isAddress, type Address, type Chain } from "viem";
-import { readFileSync } from "node:fs";
 
 /** Bebop URL slug -> viem chain. Verified live against https://api.bebop.xyz/pmm/chains */
 export const CHAINS = {
@@ -109,29 +108,6 @@ const byAddress = new Map(
     { symbol, ...t },
   ]),
 );
-
-/**
- * The PositionFactory address. `make deploy-local` writes .factory.local (gitignored) so a
- * fresh anvil fork doesn't need an env edit and a server restart; FACTORY_ADDRESS wins if
- * set. Read per call rather than cached, so redeploying is picked up live.
- *
- * .factory.local is ONLY honoured against a local fork. A fork-deployed factory has no
- * code on mainnet, so falling back to it after switching RPC_URL would point the UI at an
- * address that silently isn't there — and every quote would build calldata for nothing.
- */
-export function factoryAddress(): Address | null {
-  if (env.factoryAddress) return env.factoryAddress;
-
-  const local = /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)/.test(env.rpcUrl);
-  const file = local ? "../.factory.local" : `../deployments/base-${CHAINS[env.chain].id}.json`;
-  try {
-    const raw = readFileSync(new URL(file, import.meta.url), "utf8").trim();
-    const value = local ? raw : (JSON.parse(raw).contracts?.PositionFactory ?? "");
-    return isAddress(value) ? value : null;
-  } catch {
-    return null;
-  }
-}
 
 /** Decimals are non-negotiable for amount math, so fail loudly on an unknown token. */
 export function tokenAt(address: Address) {

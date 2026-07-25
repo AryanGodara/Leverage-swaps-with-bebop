@@ -13,6 +13,8 @@
 const $ = (id) => document.getElementById(id);
 
 let cfg = null;
+/** Sent with every request. The server keeps no notion of a "current" network. */
+let net = localStorage.getItem("network") === "fork" ? "fork" : "mainnet";
 let account = null;
 let quote = null;
 let expiryTimer = null;
@@ -57,7 +59,7 @@ async function eth(method, params = []) {
  * Every wallet action funnels through here, so there is no path that skips the check.
  */
 async function ensureChain() {
-  const want = cfg.wallet;
+  const want = active().wallet;
   if ((await eth("eth_chainId")) !== want.chainId) {
     try {
       await eth("wallet_switchEthereumChain", [{ chainId: want.chainId }]);
@@ -68,7 +70,7 @@ async function ensureChain() {
       await eth("wallet_addEthereumChain", [want]);
     }
   }
-  if (!cfg.isLocalFork) return;
+  if (net !== "fork") return;
 
   const walletHead = parseInt(await eth("eth_blockNumber"), 16);
   const serverHead = Number(cfg.blockNumber);
@@ -90,7 +92,7 @@ async function connect() {
 async function onAccount(addr) {
   account = addr;
   $("connect").textContent = short(addr);
-  $("faucet").hidden = !cfg.faucet;
+  /* faucet visibility is owned by renderNetwork */
   await Promise.all([loadBalances(), loadPositions()]);
 }
 
@@ -101,7 +103,7 @@ async function onAccount(addr) {
  */
 async function loadBalances() {
   if (!account) return;
-  const b = await (await fetch(`/api/balances?address=${account}`)).json();
+  const b = await (await fetch(`/api/balances?address=${account}&network=${net}`)).json();
   if (b.error) return;
   const badge = $("balanceBadge");
   badge.hidden = false;
@@ -153,28 +155,88 @@ async function send(tx, label) {
 
 // ---------------------------------------------------------------- config
 
+const active = () => cfg.networks[net];
+
 async function loadConfig() {
   cfg = await (await fetch("/api/config")).json();
-
-  $("chainBadge").textContent = cfg.blockNumber
-    ? `${cfg.wallet.chainName} · block ${cfg.blockNumber}`
-    : "RPC unreachable";
-  $("chainBadge").className = `badge ${cfg.blockNumber ? "ok" : "bad"}`;
 
   $("bebopBadge").textContent = cfg.hasApiKey ? `bebop: ${cfg.bebopSource || "authed"}` : "bebop: no key";
   $("bebopBadge").className = `badge ${cfg.hasApiKey ? "ok" : "bad"}`;
   if (!cfg.hasApiKey) $("api").value = "jam";
 
-  $("factoryBadge").textContent = cfg.factory ? `factory ${short(cfg.factory)}` : "no factory";
-  $("factoryBadge").className = `badge ${cfg.factory ? "ok" : "bad"}`;
-
   $("market").innerHTML = cfg.markets
     .map((m) => `<option value="${m.name}">${m.name} — lltv ${m.lltv} · max ${num(m.maxLeverage, 2)}×</option>`)
     .join("");
   syncMarket();
+  renderNetwork();
+}
 
-  if (!cfg.factory) {
-    msg($("formMsg"), "No PositionFactory deployed. Run <code>make anvil</code> then <code>make deploy-local</code>.", "info");
+/** Everything that differs between the two chains lives here. */
+function renderNetwork() {
+  const n = active();
+
+  document.querySelectorAll("#networkSwitch button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.net === net);
+  });
+
+  $("chainBadge").textContent = n.live
+    ? `${n.label} · block ${n.blockNumber}`
+    : net === "fork"
+      ? "fork stopped"
+      : "RPC unreachable";
+  $("chainBadge").className = `badge ${n.live ? "ok" : "bad"}`;
+
+  $("factoryBadge").textContent = n.factory ? `factory ${short(n.factory)}` : "no factory";
+  $("factoryBadge").className = `badge ${n.factory ? "ok" : "bad"}`;
+  $("factoryBadge").title = n.factory ?? "";
+
+  // Greyed rather than hidden: on mainnet the absence of a faucet is the point.
+  const f = $("faucet");
+  f.hidden = false;
+  f.disabled = !n.faucet;
+  f.title = n.faucet ? "Top up ETH + USDC on the fork" : "No faucet on mainnet — this is real money";
+
+  document.body.classList.toggle("is-fork", net === "fork");
+}
+
+async function switchNetwork(target) {
+  if (target === net) return;
+  const buttons = [...document.querySelectorAll("#networkSwitch button")];
+  buttons.forEach((b) => (b.disabled = true));
+  msg($("formMsg"), "");
+
+  // Clear anything belonging to the chain we are leaving.
+  quote = null;
+  clearInterval(expiryTimer);
+  $("expiryBadge").hidden = true;
+  $("quoteBody").innerHTML = `<div class="empty">Switching network…</div>`;
+
+  try {
+    // Starting the fork also deploys its factory; stopping it frees the port and the RAM.
+    const action = target === "fork" ? "start" : "stop";
+    $("chainBadge").textContent = action === "start" ? "starting anvil…" : "stopping anvil…";
+    $("chainBadge").className = "badge";
+    const res = await fetch("/api/fork", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ action }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error);
+
+    net = target;
+    localStorage.setItem("network", net);
+    await loadConfig();
+    if (account) {
+      await ensureChain();
+      await Promise.all([loadBalances(), loadPositions()]);
+    }
+    $("quoteBody").innerHTML = `<div class="empty">Set your parameters and get a quote.<br>Nothing is fetched until you click.</div>`;
+  } catch (e) {
+    await loadConfig();
+    msg($("formMsg"), e.message);
+  } finally {
+    buttons.forEach((b) => (b.disabled = false));
   }
 }
 
@@ -222,7 +284,7 @@ async function getQuote(btn, body) {
     const res = await fetch("/api/quote", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ api: $("api").value, owner: account, ...body }),
+      body: JSON.stringify({ network: net, api: $("api").value, owner: account, ...body }),
     });
     const parsed = await res.json();
     if (!res.ok) throw new Error(parsed.error || "quote failed");
@@ -398,7 +460,7 @@ async function loadPositions() {
   el.innerHTML = `<div class="empty">Loading…</div>`;
 
   try {
-    const res = await fetch(`/api/positions?owner=${account}`);
+    const res = await fetch(`/api/positions?owner=${account}&network=${net}`);
     const body = await res.json();
     if (!res.ok) throw new Error(body.error);
 
@@ -513,6 +575,9 @@ const guard = (fn) => async () => {
 
 $("connect").onclick = guard(connect);
 $("faucet").onclick = runFaucet;
+document.querySelectorAll("#networkSwitch button").forEach((b) => {
+  b.onclick = () => switchNetwork(b.dataset.net);
+});
 $("getQuote").onclick = openQuote;
 $("refreshPos").onclick = loadPositions;
 $("market").onchange = syncMarket;
