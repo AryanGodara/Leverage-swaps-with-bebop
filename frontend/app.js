@@ -11,7 +11,6 @@
  */
 
 const $ = (id) => document.getElementById(id);
-const CHAIN_ID = 8453;
 
 let cfg = null;
 let account = null;
@@ -47,20 +46,52 @@ async function eth(method, params = []) {
   return window.ethereum.request({ method, params });
 }
 
+/**
+ * Put the wallet on the network the server is serving, then prove it actually got there.
+ *
+ * Matching chainId is not sufficient on a fork. A wallet already has Base 8453 registered
+ * against the *public* RPC, so wallet_switchEthereumChain succeeds while the wallet keeps
+ * talking to mainnet — and you would then sign real transactions against a factory that
+ * only exists on your fork. Comparing block heights is the only way to catch that.
+ *
+ * Every wallet action funnels through here, so there is no path that skips the check.
+ */
+async function ensureChain() {
+  const want = cfg.wallet;
+  if ((await eth("eth_chainId")) !== want.chainId) {
+    try {
+      await eth("wallet_switchEthereumChain", [{ chainId: want.chainId }]);
+    } catch (e) {
+      // 4902 = chain unknown to the wallet. Some wallets bury the code one level down.
+      const code = e?.code ?? e?.data?.originalError?.code;
+      if (code !== 4902) throw e;
+      await eth("wallet_addEthereumChain", [want]);
+    }
+  }
+  if (!cfg.isLocalFork) return;
+
+  const walletHead = parseInt(await eth("eth_blockNumber"), 16);
+  const serverHead = Number(cfg.blockNumber);
+  if (Math.abs(walletHead - serverHead) > 50) {
+    throw new Error(
+      `Wallet is on ${want.chainName} but its RPC is at block ${walletHead}, while the fork is at ${serverHead}. ` +
+        `It is pointed at real Base, not your anvil fork. In MetaMask: Networks → Base → edit, and select the ` +
+        `RPC ${want.rpcUrls[0]} (add it if it isn't listed).`,
+    );
+  }
+}
+
 async function connect() {
   const [addr] = await eth("eth_requestAccounts");
+  await ensureChain();
   account = addr;
-  const chainId = parseInt(await eth("eth_chainId"), 16);
-  if (chainId !== CHAIN_ID) {
-    // The local fork also reports 8453, so this catches a genuinely wrong network.
-    throw new Error(`Wallet is on chain ${chainId}; switch to Base (${CHAIN_ID}). For a local fork add a network with RPC http://127.0.0.1:8545 and chain id ${CHAIN_ID}.`);
-  }
   $("connect").textContent = short(addr);
   await loadPositions();
 }
 
 /** Send a tx and wait for the receipt. Polling beats a socket for a handful of txs. */
 async function send(tx, label) {
+  await ensureChain(); // the user can switch networks between quote and click
   const hash = await eth("eth_sendTransaction", [{ from: account, to: tx.to, data: tx.data }]);
   for (let i = 0; i < 120; i++) {
     const r = await eth("eth_getTransactionReceipt", [hash]);
@@ -79,7 +110,7 @@ async function loadConfig() {
   cfg = await (await fetch("/api/config")).json();
 
   $("chainBadge").textContent = cfg.blockNumber
-    ? `${cfg.chain}${cfg.isLocalFork ? " fork" : ""} · block ${cfg.blockNumber}`
+    ? `${cfg.wallet.chainName} · block ${cfg.blockNumber}`
     : "RPC unreachable";
   $("chainBadge").className = `badge ${cfg.blockNumber ? "ok" : "bad"}`;
 
@@ -127,6 +158,8 @@ async function getQuote() {
   clearInterval(expiryTimer);
 
   try {
+    // Prompts the wallet to switch if needed, rather than failing later at send time.
+    await ensureChain();
     const res = await fetch("/api/quote", {
       method: "POST",
       headers: { "content-type": "application/json" },
@@ -309,11 +342,11 @@ async function loadPositions() {
     el.innerHTML = `<table>
       <thead><tr>
         <th>Market</th><th>Collateral</th><th>Debt</th><th>Exposure</th>
-        <th>Leverage</th><th>LTV</th><th>Health</th><th>Liq. price</th>
+        <th>Leverage</th><th>LTV</th><th>Health</th><th>Liq. price</th><th></th>
       </tr></thead>
       <tbody>${body.positions
         .map(
-          (p) => `<tr>
+          (p, i) => `<tr>
           <td>${p.market}<div class="mono-dim">#${p.index} ${short(p.address)}</div></td>
           <td>${num(p.collateral, 6)}<div class="mono-dim">${p.collateralSymbol}</div></td>
           <td>${usd(p.debt)}<div class="mono-dim">${p.loanSymbol}</div></td>
@@ -322,9 +355,26 @@ async function loadPositions() {
           <td>${pct(p.ltv, 1)}<div class="mono-dim">of ${pct(p.lltv, 0)}</div></td>
           <td class="${hfClass(p.healthFactor)}">${hfText(p.healthFactor)}</td>
           <td>${usd(p.liquidationPrice)}<div class="mono-dim">now ${usd(p.oraclePrice)}</div></td>
-        </tr>`,
+          <td><button class="small ghost" data-verify="${i}">verify</button></td>
+        </tr>
+        <tr id="verify-${i}" hidden><td colspan="9">
+          <div class="verify">
+            <p>Read this position straight off the chain. Every number above comes from these calls.</p>
+            <div class="kv"><span class="k">position clone</span><span class="v"><code>${p.address}</code></span></div>
+            ${p.verify.map((v) => `<label>${v.label}</label><pre>${v.cmd}</pre>`).join("")}
+          </div>
+        </td></tr>`,
         )
         .join("")}</tbody></table>`;
+
+    // One delegated handler beats a listener per row.
+    el.querySelectorAll("[data-verify]").forEach((b) => {
+      b.onclick = () => {
+        const row = $(`verify-${b.dataset.verify}`);
+        row.hidden = !row.hidden;
+        b.textContent = row.hidden ? "verify" : "hide";
+      };
+    });
   } catch (e) {
     el.innerHTML = `<div class="body"><div class="msg err">${e.message}</div></div>`;
   }
