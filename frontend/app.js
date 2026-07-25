@@ -134,7 +134,12 @@ async function runFaucet() {
 /** Send a tx and wait for the receipt. Polling beats a socket for a handful of txs. */
 async function send(tx, label) {
   await ensureChain(); // the user can switch networks between quote and click
-  const hash = await eth("eth_sendTransaction", [{ from: account, to: tx.to, data: tx.data }]);
+  // Forward the gas fields the server computed. MetaMask prices chain 8453 with its own
+  // gas API, which knows real Base and not the fork, and shows "Network fee: Unavailable"
+  // if left to estimate.
+  const hash = await eth("eth_sendTransaction", [
+    { from: account, to: tx.to, data: tx.data, gas: tx.gas, maxFeePerGas: tx.maxFeePerGas, maxPriorityFeePerGas: tx.maxPriorityFeePerGas },
+  ]);
   for (let i = 0; i < 120; i++) {
     const r = await eth("eth_getTransactionReceipt", [hash]);
     if (r) {
@@ -190,11 +195,23 @@ const syncLev = () => ($("levVal").textContent = Number($("leverage").value).toF
 
 // ---------------------------------------------------------------- quote
 
-async function getQuote() {
-  const btn = $("getQuote");
+const openQuote = () =>
+  getQuote($("getQuote"), {
+    market: $("market").value,
+    api: $("api").value,
+    equity: $("equity").value,
+    leverage: Number($("leverage").value),
+    minHealthFactor: Number($("minHf").value),
+    maxSlippage: Number($("slippage").value),
+    index: 0,
+  });
+
+/** One request path for every mode; the server decides what the action is. */
+async function getQuote(btn, body) {
   msg($("formMsg"), "");
   if (!account) return msg($("formMsg"), "Connect a wallet first.");
 
+  const label = btn.textContent;
   btn.disabled = true;
   btn.textContent = "Quoting…";
   clearInterval(expiryTimer);
@@ -205,21 +222,13 @@ async function getQuote() {
     const res = await fetch("/api/quote", {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        market: $("market").value,
-        api: $("api").value,
-        equity: $("equity").value,
-        leverage: Number($("leverage").value),
-        maxSlippage: Number($("slippage").value),
-        minHealthFactor: Number($("minHf").value),
-        owner: account,
-        index: 0,
-      }),
+      body: JSON.stringify({ api: $("api").value, owner: account, ...body }),
     });
-    const body = await res.json();
-    if (!res.ok) throw new Error(body.error || "quote failed");
-    quote = body;
+    const parsed = await res.json();
+    if (!res.ok) throw new Error(parsed.error || "quote failed");
+    quote = parsed;
     renderQuote();
+    $("quoteBody").scrollIntoView({ behavior: "smooth", block: "nearest" });
   } catch (e) {
     quote = null;
     $("quoteBody").innerHTML = `<div class="empty">No quote.</div>`;
@@ -227,7 +236,7 @@ async function getQuote() {
     msg($("formMsg"), e.message);
   } finally {
     btn.disabled = false;
-    btn.textContent = "Get quote";
+    btn.textContent = label;
   }
 }
 
@@ -241,31 +250,40 @@ function renderQuote() {
   const willRevert = h.postHf != null && h.postHf < h.minHf;
   const levCeiling = h.minHf > m.lltv ? h.minHf / (h.minHf - m.lltv) : m.maxLeverage;
 
+  // Unwinding sells collateral back into the debt token, so the whole panel flips.
+  const unwind = quote.mode !== "open";
+  const sellSym = unwind ? m.collateralSymbol : m.loanSymbol;
+  const buySym = unwind ? m.loanSymbol : m.collateralSymbol;
+  const sellDp = unwind ? 6 : 2;
+  const buyDp = unwind ? 2 : 6;
+  // Execution price is always quoted as loan-per-collateral so it compares to the oracle.
+  const execPrice = unwind ? (s.minOut === 0 ? 0 : s.minOut / s.sell) : s.executionPrice;
+
   $("quoteBody").innerHTML = `
     <div class="body">
       <div class="hero">
-        <span class="big">${num(s.sell, 2)}</span><span class="mono-dim">${m.loanSymbol}</span>
+        <span class="big">${num(s.sell, sellDp)}</span><span class="mono-dim">${sellSym}</span>
         <span class="arrow">→</span>
-        <span class="big">${num(s.minOut, 6)}</span><span class="mono-dim">${m.collateralSymbol}</span>
+        <span class="big">${num(s.minOut, buyDp)}</span><span class="mono-dim">${buySym}</span>
       </div>
 
       <div class="grid">
         <div>
           <div class="sub">Execution</div>
-          ${kv("Price", `${usd(s.executionPrice)} ${m.loanSymbol}`)}
+          ${kv("Price", `${usd(execPrice)} ${m.loanSymbol}`)}
           ${kv("Oracle price", `${usd(m.oraclePrice)} ${m.loanSymbol}`)}
-          ${kv("vs oracle", pct(s.executionPrice / m.oraclePrice - 1, 3), s.executionPrice > m.oraclePrice ? "warn" : "good")}
+          ${kv("vs oracle", pct(execPrice / m.oraclePrice - 1, 3), (unwind ? execPrice < m.oraclePrice : execPrice > m.oraclePrice) ? "warn" : "good")}
           ${kv("Price impact", s.priceImpact == null ? "—" : pct(s.priceImpact, 4))}
           ${kv("Slippage room", s.slippageRoom === 0 ? '<span class="good">0% (firm)</span>' : pct(s.slippageRoom / 100, 3))}
-          ${kv("Expected out", `${num(s.expected, 6)} ${m.collateralSymbol}`)}
-          ${kv("Guaranteed out", `${num(s.minOut, 6)} ${m.collateralSymbol}`)}
+          ${kv("Expected out", `${num(s.expected, buyDp)} ${buySym}`)}
+          ${kv("Guaranteed out", `${num(s.minOut, buyDp)} ${buySym}`)}
         </div>
 
         <div>
           <div class="sub">Health</div>
           ${kv("Health factor", `<span class="${hfClass(h.preHf)}">${hfText(h.preHf)}</span><span class="arrow">→</span><span class="${hfClass(h.postHf)}">${hfText(h.postHf)}</span>`)}
-          ${kv("Min accepted", num(h.minHf, 2), willRevert ? "bad" : "")}
-          ${kv("Leverage ceiling", `${num(levCeiling, 2)}×`, willRevert ? "bad" : "")}
+          ${unwind ? "" : kv("Min accepted", num(h.minHf, 2), willRevert ? "bad" : "")}
+          ${unwind ? "" : kv("Leverage ceiling", `${num(levCeiling, 2)}×`, willRevert ? "bad" : "")}
           ${kv("LLTV", pct(m.lltv, 0))}
           ${kv("Liquidation price", `${usd(h.liquidationPrice)} ${m.loanSymbol}`)}
           ${kv("Buffer to liq.", drop == null ? "—" : pct(drop, 1), drop != null && drop < 0.15 ? "bad" : drop != null && drop < 0.3 ? "warn" : "good")}
@@ -273,12 +291,14 @@ function renderQuote() {
 
         <div>
           <div class="sub">Position after</div>
-          ${kv("Collateral", `${num(h.postCollateral, 6)} ${m.collateralSymbol}`)}
-          ${kv("Debt", `${usd(h.postDebt)} ${m.loanSymbol}`)}
+          ${kv("Collateral", `${num(h.preCollateral, 6)}<span class="arrow">→</span>${num(h.postCollateral, 6)}`)}
+          ${kv("Debt", `${usd(h.preDebt)}<span class="arrow">→</span>${usd(h.postDebt)}`)}
           ${kv("Exposure", `${usd(h.exposure)} ${m.loanSymbol}`)}
-          ${kv("Equity added", `${usd(h.equityAdded)} ${m.loanSymbol}`)}
+          ${unwind
+            ? kv("Paid out to you", `${usd(h.returned)} ${m.loanSymbol}`, "good")
+            : kv("Equity added", `${usd(h.equityAdded)} ${m.loanSymbol}`)}
           ${kv("Total equity", `${usd(h.postEquity)} ${m.loanSymbol}`)}
-          ${kv("Leverage", h.postLeverage == null ? "—" : `${num(h.postLeverage, 2)}×`)}
+          ${kv("Leverage", h.postLeverage == null ? "closed" : `${num(h.postLeverage, 2)}×`)}
         </div>
 
         <div>
@@ -305,17 +325,23 @@ function renderQuote() {
             ? `<div class="msg err">Post-open health factor ${num(h.postHf, 3)} is below your minimum ${num(h.minHf, 2)}. The contract asserts this and would revert. Drop to ${num(Math.floor(levCeiling * 10) / 10, 1)}× or lower, or reduce the minimum health factor.</div>`
             : ""
         }</div>
-        ${tx.approve ? `<button class="ghost" id="approveBtn">Approve ${num(h.equity, 2)} ${m.loanSymbol}</button>` : ""}
+        ${tx.approve ? `<button class="ghost" id="approveBtn">Approve ${num(h.equityAdded, 2)} ${m.loanSymbol}</button>` : ""}
         <button id="openBtn"${willRevert ? " disabled" : ""}>${
           willRevert
             ? "Health factor too low"
-            : `${h.preDebt > 0 ? "Add to" : "Open"} position${h.postLeverage ? ` — ${num(h.postLeverage, 1)}× after` : ""}`
+            : quote.mode === "close-full"
+              ? `Close position — receive ${usd(h.returned)} ${m.loanSymbol}`
+              : quote.mode === "close"
+                ? `Close part — receive ${usd(h.returned)} ${m.loanSymbol}`
+                : quote.mode === "deleverage"
+                  ? `Deleverage to ${num(h.postLeverage, 2)}×`
+                  : `${h.preDebt > 0 ? "Add to" : "Open"} position${h.postLeverage ? ` — ${num(h.postLeverage, 1)}× after` : ""}`
         }</button>
       </div>
     </div>`;
 
   if (tx.approve) $("approveBtn").onclick = () => runTx(tx.approve, "Approval", false);
-  if (!willRevert) $("openBtn").onclick = () => runTx(tx.open, "Open", true);
+  if (!willRevert) $("openBtn").onclick = () => runTx(tx.execute, "Open", true);
 
   startCountdown();
 }
@@ -397,8 +423,30 @@ async function loadPositions() {
           <td>${pct(p.ltv, 1)}<div class="mono-dim">of ${pct(p.lltv, 0)}</div></td>
           <td class="${hfClass(p.healthFactor)}">${hfText(p.healthFactor)}</td>
           <td>${usd(p.liquidationPrice)}<div class="mono-dim">now ${usd(p.oraclePrice)}</div></td>
-          <td><button class="small ghost" data-verify="${i}">verify</button></td>
+          <td class="nowrap">
+            <button class="small" data-manage="${i}">manage</button>
+            <button class="small ghost" data-verify="${i}">verify</button>
+          </td>
         </tr>
+        <tr id="manage-${i}" hidden><td colspan="9">
+          <div class="manage">
+            <div class="field">
+              <label for="cmode-${i}">Action</label>
+              <select id="cmode-${i}">
+                <option value="close">Close — take part of the position off, get equity back</option>
+                <option value="deleverage">Deleverage — repay debt, keep equity in</option>
+              </select>
+            </div>
+            <div class="field">
+              <div class="lev-head">
+                <label for="cfrac-${i}" style="margin:0"><span id="cfracLabel-${i}">Close</span></label>
+                <b><span id="cfracVal-${i}">100</span>%</b>
+              </div>
+              <input type="range" id="cfrac-${i}" min="5" max="100" step="5" value="100">
+            </div>
+            <button data-quote-close="${i}">Quote</button>
+          </div>
+        </td></tr>
         <tr id="verify-${i}" hidden><td colspan="9">
           <div class="verify">
             <p>Read this position straight off the chain. Every number above comes from these calls.</p>
@@ -409,13 +457,44 @@ async function loadPositions() {
         )
         .join("")}</tbody></table>`;
 
-    // One delegated handler beats a listener per row.
+    // Delegated handlers beat a listener per row.
+    const toggle = (btn, prefix, key, open, shut) => {
+      const row = $(`${prefix}-${btn.dataset[key]}`);
+      row.hidden = !row.hidden;
+      btn.textContent = row.hidden ? shut : open;
+    };
     el.querySelectorAll("[data-verify]").forEach((b) => {
-      b.onclick = () => {
-        const row = $(`verify-${b.dataset.verify}`);
-        row.hidden = !row.hidden;
-        b.textContent = row.hidden ? "verify" : "hide";
+      b.onclick = () => toggle(b, "verify", "verify", "hide", "verify");
+    });
+    el.querySelectorAll("[data-manage]").forEach((b) => {
+      b.onclick = () => toggle(b, "manage", "manage", "close", "manage");
+    });
+
+    body.positions.forEach((p, i) => {
+      const frac = $(`cfrac-${i}`);
+      const mode = $(`cmode-${i}`);
+      const sync = () => {
+        $(`cfracVal-${i}`).textContent = frac.value;
+        $(`cfracLabel-${i}`).textContent = mode.value === "close" ? "Close" : "Repay debt";
       };
+      frac.oninput = sync;
+      mode.onchange = sync;
+      sync();
+    });
+    el.querySelectorAll("[data-quote-close]").forEach((b) => {
+      const i = b.dataset.quoteClose;
+      const p = body.positions[i];
+      b.onclick = () =>
+        getQuote(b, {
+          mode: $(`cmode-${i}`).value,
+          market: p.market,
+          index: p.index,
+          fraction: Number($(`cfrac-${i}`).value) / 100,
+          maxSlippage: Number($("slippage").value),
+          minHealthFactor: Number($("minHf").value),
+          equity: "0",
+          leverage: 0,
+        });
     });
   } catch (e) {
     el.innerHTML = `<div class="body"><div class="msg err">${e.message}</div></div>`;
@@ -434,7 +513,7 @@ const guard = (fn) => async () => {
 
 $("connect").onclick = guard(connect);
 $("faucet").onclick = runFaucet;
-$("getQuote").onclick = getQuote;
+$("getQuote").onclick = openQuote;
 $("refreshPos").onclick = loadPositions;
 $("market").onchange = syncMarket;
 $("leverage").oninput = syncLev;
