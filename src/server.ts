@@ -1,121 +1,232 @@
 /**
- * Preview server. GET / serves the order form, POST /api/quote prices it against
- * Morpho Blue + Bebop. Nothing here signs or broadcasts — read-only until we have
- * contracts. Aave stays in src/aave.ts for comparison but is not on this path.
+ * API + static UI on one port.
+ *
+ * The browser never talks to Bebop directly: the API key must stay server-side, and every
+ * quote has to pass through the 1 RPS gate in bebop.ts. The frontend therefore needs no
+ * web3 library — it asks here for a quote and gets back ready-to-send calldata, then uses
+ * window.ethereum only to sign and broadcast.
  */
-import { parseUnits, formatUnits, isAddress, type Address } from "viem";
-import { env, MORPHO, MORPHO_MARKETS, tokenAt, type MarketName } from "./config";
-import { quote, chains, minOut, secondsToExpiry, BebopError, type BebopApi } from "./bebop";
-import { getMarketState, getOraclePrice, getPosition, formatPrice, ORACLE_PRICE_SCALE } from "./morpho";
-import { projectLeverage } from "./leverage";
+import { parseUnits, formatUnits, isAddress, encodeFunctionData, erc20Abi, type Address } from "viem";
+import { env, MORPHO, MORPHO_MARKETS, tokenAt, factoryAddress, type MarketName } from "./config";
+import { quote, chains, secondsToExpiry, BebopError, type BebopApi } from "./bebop";
+import {
+  getMarketState,
+  getOraclePrice,
+  getPosition,
+  getRates,
+  listPositions,
+  liquidationPrice,
+  formatPrice,
+  factoryAbi,
+  ORACLE_PRICE_SCALE,
+  WAD,
+} from "./morpho";
+import { publicClient, isLocalFork } from "./client";
+import { PositionFactoryAbi } from "./abis.generated";
 
-type Order = {
+/**
+ * Bebop's on-chain venues. RFQ tx.to is BebopSettlement (selector 0x4dcebcba swapSingle);
+ * the router exists for other flows. Both are allow-listed in the deployed factory.
+ */
+const VENUES = {
+  pmm: {
+    router: "0xBeb0009ACa35087ce7cCF11637E24dd1Aad3bf2A",
+    settlement: "0xbbbbbBB520d69a9775E85b458C58c648259FAD5F",
+  },
+  jam: {
+    router: "0xbeb0b0623f66bE8cE162EbDfA2ec543A522F4ea6",
+    settlement: "0xbeb0b0623f66bE8cE162EbDfA2ec543A522F4ea6",
+  },
+} as const satisfies Record<BebopApi, { router: Address; settlement: Address }>;
+
+type QuoteBody = {
   market: MarketName;
-  type: "spot" | "leverage";
   api: BebopApi;
-  /** Human units of the market's collateral token. This is your own capital. */
+  /** Human units of the loan (debt) token — the user's own capital. */
   equity: string;
   leverage: number;
   maxSlippage: number;
-  taker: Address;
+  owner: Address;
+  index?: number;
+  minHealthFactor?: number;
 };
 
-async function priceOrder(o: Order) {
-  const params = MORPHO_MARKETS[o.market];
-  if (!params) throw new Error(`unknown market "${o.market}"`);
-  if (!isAddress(o.taker)) throw new Error("taker must be an address");
-  if (o.type === "leverage" && !(o.leverage > 1)) throw new Error("leverage must be > 1 (use type=spot for 1x)");
+async function priceOrder(b: QuoteBody) {
+  const params = MORPHO_MARKETS[b.market];
+  if (!params) throw new Error(`unknown market "${b.market}"`);
+  if (!isAddress(b.owner)) throw new Error("connect a wallet first");
+  if (!(b.leverage > 1)) throw new Error("leverage must be greater than 1");
+
+  const factory = factoryAddress();
+  if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
 
   const collateral = tokenAt(params.collateralToken);
   const loan = tokenAt(params.loanToken);
   const lltv = Number(params.lltv) / 1e18;
+  const index = BigInt(b.index ?? 0);
 
-  const [price, state, position] = await Promise.all([
+  // The maker signs over taker_address, so the position address must be known first.
+  const position = await publicClient.readContract({
+    address: factory,
+    abi: factoryAbi,
+    functionName: "positionOf",
+    args: [b.owner, index],
+  });
+
+  const [price, state, existing] = await Promise.all([
     getOraclePrice(params),
     getMarketState(params),
-    getPosition(params, o.taker),
+    getPosition(params, position),
   ]);
+  const rates = await getRates(params, state);
 
-  const equity = parseUnits(o.equity, collateral.decimals);
-  // Oracle price is collateral->loan scaled by 1e36, which absorbs the decimals gap.
-  const equityValue = (equity * price) / ORACLE_PRICE_SCALE;
+  const equity = parseUnits(b.equity, loan.decimals);
+  const flash = (equity * BigInt(Math.round((b.leverage - 1) * 1e6))) / 1_000_000n;
+  const sellAmount = equity + flash;
 
-  const projection = projectLeverage(1, o.type === "leverage" ? o.leverage : 1, lltv);
-  if (projection.healthFactor <= 1.05) {
-    throw new Error(
-      `${o.leverage}x lands at health factor ${projection.healthFactor.toFixed(3)} — ` +
-        `max is ~${projection.maxLeverage.toFixed(2)}x at lltv ${lltv}`,
-    );
+  const maxLeverage = 1 / (1 - lltv);
+  if (b.leverage >= maxLeverage) {
+    throw new Error(`${b.leverage}x exceeds the ${maxLeverage.toFixed(2)}x ceiling at lltv ${lltv}`);
   }
-
-  // Leverage: borrow (L-1)x the equity value and swap it into collateral.
-  // Spot: no borrow, just buy collateral with the equity value.
-  const borrow = o.type === "leverage" ? (equityValue * BigInt(Math.round(projection.debt * 1e6))) / 1_000_000n : 0n;
-  const sellAmount = borrow > 0n ? borrow : equityValue;
-
-  if (borrow > state.liquidity) {
+  if (flash > state.liquidity) {
     throw new Error(
-      `market has ${formatUnits(state.liquidity, loan.decimals)} ${loan.symbol} free, ` +
-        `this needs ${formatUnits(borrow, loan.decimals)}`,
+      `market has ${formatUnits(state.liquidity, loan.decimals)} ${loan.symbol} free, this needs ${formatUnits(flash, loan.decimals)}`,
     );
   }
 
   const q = await quote({
-    api: o.api,
+    api: b.api,
+    chain: "base",
     sellTokens: params.loanToken,
     buyTokens: params.collateralToken,
     sellAmounts: sellAmount,
-    takerAddress: o.taker,
-    gasless: false, // firm, self-executed — the only mode usable inside a flashloan
-    slippage: o.maxSlippage,
+    takerAddress: position,
+    receiverAddress: position,
+    originAddress: b.owner, // the real user behind the contract taker
+    gasless: false, // firm price, self-executed — the only mode usable in a flashloan
+    skipValidation: true, // the position holds nothing at quote time
+    slippage: b.maxSlippage,
   });
 
-  const bought = minOut(q, params.collateralToken);
-  const totalCollateral = equity + bought;
-  const debtValue = borrow;
-  const collateralValue = (totalCollateral * price) / ORACLE_PRICE_SCALE;
+  const leg = q.buyTokens[params.collateralToken] ?? Object.values(q.buyTokens)[0];
+  if (!leg) throw new Error("quote returned no buy leg");
+  if (!q.tx) throw new Error("quote returned no tx — gasless=false was not honoured");
+
+  const venue = VENUES[b.api];
+  const to = q.tx.to.toLowerCase();
+  if (to !== venue.router.toLowerCase() && to !== venue.settlement.toLowerCase()) {
+    throw new Error(`Bebop returned an unrecognised venue ${q.tx.to}; the factory would reject it`);
+  }
+
+  const expected = BigInt(leg.amount);
+  const minOut = BigInt(leg.minimumAmount ?? leg.amount);
+
+  // Worst case: everything below is computed from minOut, not the expected fill.
+  const newCollateral = existing.collateral + minOut;
+  const newDebt = existing.borrowAssets + flash;
+  const newValue = (newCollateral * price) / ORACLE_PRICE_SCALE;
+  const postHf = newDebt === 0n ? null : Number((newValue * params.lltv) / newDebt) / 1e18;
+
+  const minHf = BigInt(Math.round((b.minHealthFactor ?? 1.05) * 1e18));
+
+  const action = {
+    mode: 0, // OPEN
+    market: params,
+    deadline: BigInt(q.expiry), // never outlive the quote
+    minHealthFactor: minHf,
+    receiver: b.owner,
+    equity,
+    flash,
+    borrowAmount: 0n,
+    repayShares: 0n,
+    repayAssets: 0n,
+    withdrawAmount: 0n,
+    maxSell: sellAmount,
+    minOut,
+  };
+
+  const allowance = await publicClient.readContract({
+    address: params.loanToken,
+    abi: erc20Abi,
+    functionName: "allowance",
+    args: [b.owner, position],
+  });
 
   return {
-    order: o,
+    position: { address: position, index: Number(index), deployed: existing.collateral > 0n },
     market: {
-      name: o.market,
+      name: b.market,
       lltv,
+      collateralSymbol: collateral.symbol,
+      loanSymbol: loan.symbol,
       oraclePrice: formatPrice(price, collateral.decimals, loan.decimals),
-      liquidity: formatUnits(state.liquidity, loan.decimals),
+      liquidity: Number(formatUnits(state.liquidity, loan.decimals)),
       utilization: state.utilization,
+      borrowApy: rates.borrowApy,
+      supplyApy: rates.supplyApy,
+      maxLeverage,
     },
     swap: {
-      sell: `${formatUnits(sellAmount, loan.decimals)} ${loan.symbol}`,
-      buyExpected: formatUnits(BigInt(Object.values(q.buyTokens)[0]!.amount), collateral.decimals),
-      buyMinimum: formatUnits(bought, collateral.decimals),
+      sell: Number(formatUnits(sellAmount, loan.decimals)),
+      expected: Number(formatUnits(expected, collateral.decimals)),
+      minOut: Number(formatUnits(minOut, collateral.decimals)),
+      /** RFQ is firm: expected == minOut, so this is 0. JAM leaves real slippage room. */
+      slippageRoom: expected === 0n ? 0 : Number(((expected - minOut) * 10_000n) / expected) / 100,
+      executionPrice: Number(formatUnits(sellAmount, loan.decimals)) / Number(formatUnits(minOut, collateral.decimals)),
       priceImpact: q.priceImpact,
-      expiresInSeconds: secondsToExpiry(q),
       quoteId: q.quoteId,
+      expiry: q.expiry,
+      expiresInSeconds: secondsToExpiry(q),
+      venue: q.tx.to,
       approvalTarget: q.approvalTarget,
-      settlementAddress: q.settlementAddress,
-      hasTx: q.tx !== null,
       warnings: q.warnings,
     },
-    /** Worst case: computed off Bebop's minimum output, not its expected output. */
-    projected: {
-      totalCollateral: formatUnits(totalCollateral, collateral.decimals),
-      debt: formatUnits(debtValue, loan.decimals),
-      ltv: collateralValue === 0n ? 0 : Number(debtValue) / Number(collateralValue),
-      healthFactor:
-        debtValue === 0n ? Infinity : Number((collateralValue * params.lltv) / debtValue) / 1e18,
-      maxLeverage: projection.maxLeverage,
+    health: {
+      preHf: existing.borrowAssets === 0n ? null : existing.healthFactor,
+      postHf,
+      minHf: Number(minHf) / 1e18,
+      preCollateral: Number(formatUnits(existing.collateral, collateral.decimals)),
+      postCollateral: Number(formatUnits(newCollateral, collateral.decimals)),
+      preDebt: Number(formatUnits(existing.borrowAssets, loan.decimals)),
+      postDebt: Number(formatUnits(newDebt, loan.decimals)),
+      equity: Number(b.equity),
+      exposure: Number(formatUnits(newValue, loan.decimals)),
+      liquidationPrice: formatPrice(
+        liquidationPrice(newCollateral, newDebt, params.lltv),
+        collateral.decimals,
+        loan.decimals,
+      ),
+      /** How far the collateral can fall before liquidation. */
+      priceDropToLiquidation:
+        postHf && postHf > 0 ? 1 - 1 / postHf : null,
     },
-    existingPosition: {
-      collateral: formatUnits(position.collateral, collateral.decimals),
-      debt: formatUnits(position.borrowAssets, loan.decimals),
-      healthFactor: position.healthFactor,
+    /** Everything the browser needs to send. No web3 library required client-side. */
+    tx: {
+      approve:
+        allowance >= equity
+          ? null
+          : {
+              to: params.loanToken,
+              data: encodeFunctionData({
+                abi: erc20Abi,
+                functionName: "approve",
+                args: [position, equity],
+              }),
+            },
+      open: {
+        to: factory,
+        data: encodeFunctionData({
+          abi: PositionFactoryAbi,
+          functionName: "execute",
+          args: [index, action, { target: q.tx.to, approvalTarget: q.approvalTarget, data: q.tx.data }],
+        }),
+      },
     },
   };
 }
 
-// JSON.stringify turns Infinity into null, which makes "no debt" indistinguishable from
-// "unknown" and silently breaks `hf < 1.05` on the client. Keep Infinity in the math,
-// stringify it only at the wire boundary. BigInt needs the same treatment.
+// JSON.stringify destroys both BigInt (throws) and Infinity (becomes null, which makes
+// "no debt" indistinguishable from "unknown"). Handle both at the wire boundary only.
 const json = (body: unknown, status = 200) =>
   new Response(
     JSON.stringify(
@@ -127,42 +238,120 @@ const json = (body: unknown, status = 200) =>
     { status, headers: { "content-type": "application/json", "cache-control": "no-store" } },
   );
 
+const fail = (e: unknown) => {
+  if (e instanceof BebopError) {
+    const hint = env.bebopSourceAuth ? "" : " (no BEBOP_SOURCE_AUTH set — RFQ needs it; try api=jam)";
+    return json({ error: e.message + hint, requestId: e.requestId }, 502);
+  }
+  return json({ error: e instanceof Error ? e.message : String(e) }, 400);
+};
+
+const ui = (path: string) => new URL(`../frontend/${path}`, import.meta.url);
+
 const server = Bun.serve({
   port: env.port,
   routes: {
-    "/": () =>
-      new Response(Bun.file(new URL("./index.html", import.meta.url)), {
-        headers: { "content-type": "text/html; charset=utf-8" },
-      }),
+    "/": () => new Response(Bun.file(ui("index.html")), { headers: { "content-type": "text/html; charset=utf-8" } }),
+    "/app.js": () =>
+      new Response(Bun.file(ui("app.js")), { headers: { "content-type": "text/javascript; charset=utf-8" } }),
 
-    "/api/config": () =>
-      json({
+    "/api/config": async () => {
+      const factory = factoryAddress();
+      let blockNumber: string | null = null;
+      try {
+        blockNumber = (await publicClient.getBlockNumber()).toString();
+      } catch {
+        /* RPC down — the UI shows this as disconnected */
+      }
+      return json({
         chain: env.chain,
-        markets: Object.keys(MORPHO_MARKETS),
+        chainId: publicClient.chain?.id,
+        rpcUrl: env.rpcUrl,
+        isLocalFork,
+        blockNumber,
+        factory,
         morpho: MORPHO[env.chain as keyof typeof MORPHO] ?? null,
         hasApiKey: env.bebopSourceAuth.length > 0,
         bebopSource: env.bebopSource || null,
-      }),
+        markets: Object.entries(MORPHO_MARKETS).map(([name, p]) => ({
+          name,
+          lltv: Number(p.lltv) / 1e18,
+          maxLeverage: 1 / (1 - Number(p.lltv) / 1e18),
+          collateral: tokenAt(p.collateralToken).symbol,
+          loan: tokenAt(p.loanToken).symbol,
+        })),
+      });
+    },
 
-    "/api/chains": async () => json({ pmm: await chains("pmm"), jam: await chains("jam") }),
+    "/api/chains": async () => {
+      try {
+        return json({ pmm: await chains("pmm"), jam: await chains("jam") });
+      } catch (e) {
+        return fail(e);
+      }
+    },
 
     "/api/quote": {
       POST: async (req) => {
         try {
-          return json(await priceOrder((await req.json()) as Order));
+          return json(await priceOrder((await req.json()) as QuoteBody));
         } catch (e) {
-          if (e instanceof BebopError) {
-            const hint = env.bebopSourceAuth ? "" : " (no BEBOP_SOURCE_AUTH set — RFQ needs it; try api=jam)";
-            return json({ error: e.message + hint, requestId: e.requestId }, 502);
-          }
-          return json({ error: e instanceof Error ? e.message : String(e) }, 400);
+          return fail(e);
         }
       },
+    },
+
+    "/api/positions": async (req) => {
+      try {
+        const owner = new URL(req.url).searchParams.get("owner");
+        if (!owner || !isAddress(owner)) throw new Error("owner query param must be an address");
+        const factory = factoryAddress();
+        if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
+
+        const positions = await listPositions(factory, owner);
+        const enriched = await Promise.all(
+          positions.map(async (p) => {
+            const params = MORPHO_MARKETS[p.market as MarketName]!;
+            const collateral = tokenAt(params.collateralToken);
+            const loan = tokenAt(params.loanToken);
+            const price = await getOraclePrice(params);
+            const value = (p.collateral * price) / ORACLE_PRICE_SCALE;
+            const equity = value > p.borrowAssets ? value - p.borrowAssets : 0n;
+            return {
+              index: p.index,
+              address: p.address,
+              market: p.market,
+              collateral: Number(formatUnits(p.collateral, collateral.decimals)),
+              collateralSymbol: collateral.symbol,
+              debt: Number(formatUnits(p.borrowAssets, loan.decimals)),
+              loanSymbol: loan.symbol,
+              exposure: Number(formatUnits(value, loan.decimals)),
+              equity: Number(formatUnits(equity, loan.decimals)),
+              leverage: equity === 0n ? null : Number((value * WAD) / equity) / 1e18,
+              healthFactor: p.healthFactor,
+              ltv: p.ltv,
+              lltv: p.lltv,
+              oraclePrice: formatPrice(price, collateral.decimals, loan.decimals),
+              liquidationPrice: formatPrice(
+                liquidationPrice(p.collateral, p.borrowAssets, params.lltv),
+                collateral.decimals,
+                loan.decimals,
+              ),
+            };
+          }),
+        );
+        return json({ owner, factory, positions: enriched });
+      } catch (e) {
+        return fail(e);
+      }
     },
   },
   error: (e) => json({ error: e.message }, 500),
 });
 
 console.log(
-  `bebop-base-infra on http://localhost:${server.port}  chain=${env.chain}  auth=${env.bebopSourceAuth ? env.bebopSource || "set" : "none"}`,
+  `bebop-base-infra  http://localhost:${server.port}` +
+    `  chain=${env.chain}${isLocalFork ? " (local fork)" : ""}` +
+    `  bebop=${env.bebopSourceAuth ? env.bebopSource || "authed" : "no key"}` +
+    `  factory=${factoryAddress() ?? "not deployed"}`,
 );

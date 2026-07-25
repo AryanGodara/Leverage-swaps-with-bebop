@@ -10,35 +10,117 @@ src/
   bebop.ts      Bebop RFQ (/pmm/v3) + Aggregation (/jam/v2), 1 RPS gated
   morpho.ts     Morpho Blue reads: market id, position, oracle, share math
   aave.ts       Aave v3 reads (comparison only)
-  leverage.ts   leverage -> health factor arithmetic, shared by both
-  server.ts     Bun.serve: GET / form, POST /api/quote
+  leverage.ts   leverage -> health factor arithmetic
+  server.ts     Bun.serve: GET / form, POST /api/quote (preview only)
   index.html    the order form (plain HTML, no framework)
-contracts/      Foundry. Fork tests against live Base.
-test/           bun tests — hit the live API and live RPC, no mocks
-scripts/abis.ts forge artifacts -> typed viem ABIs
-reference/      the original Python prototype
+contracts/src/
+  Position.sol         open / increase / reduce / close, atomically
+  PositionFactory.sol  CREATE2 clones with addresses known before deployment
+  interfaces/IMorpho.sol
+contracts/test/  fork tests against live Base
+test/            bun tests — live API and live RPC, no mocks
+scripts/
+  abis.ts        forge artifacts -> typed viem ABIs + bytecode
+  e2e-open.ts    real Bebop quote -> real leveraged open on an anvil fork
+reference/       the original Python prototype
 ```
 
 ## Setup
 
 ```bash
-make setup     # bun install, clone forge-std, create .env
+make setup     # bun install, clone forge-std + openzeppelin, create .env
 ```
 
 Then fill in `BEBOP_SOURCE_AUTH` in `.env`.
 
-`forge-std` is a pinned shallow clone under `contracts/lib/`, not a submodule — nothing
-to init on a fresh clone, and it's gitignored since `make setup` reproduces it.
+`forge-std` and `openzeppelin-contracts` are pinned shallow clones under `contracts/lib/`,
+not submodules — nothing to init on a fresh clone, and they're gitignored since
+`make setup` reproduces them.
 
 ## Run
 
 ```bash
 make test                  # bun tests + forge tests
-bun dev                    # http://localhost:3000  (--hot reload)
+make build                 # forge build + regenerate typed ABIs
 bun run typecheck
-bun run abis               # after `cd contracts && forge build`
-anvil --fork-url $RPC_URL  # local fork for execution tests
 ```
+
+## Testing against a local fork
+
+One `RPC_URL` in `.env` (a keyed endpoint) is the single upstream: tests, forge fork
+tests, and anvil's fork source all read it. Only `dev-fork` and the local scripts
+override it to `http://127.0.0.1:8545`, so nothing else can accidentally read the fork.
+
+```bash
+make anvil                        # forks Base from RPC_URL, chain id 8453
+make deploy-local                 # deploys PositionFactory, writes .factory.local
+make fund TO=0xYourWallet         # USDC + ETH on the fork, so Approve/Open can run
+make dev-fork                     # API + UI on http://localhost:3000, reading the fork
+```
+
+`make dev` is the same server against real Base (read-only preview). `make e2e` runs the
+whole open flow headless, no browser.
+
+`make deploy-local` writes `.factory.local`, which the server reads per request, so
+re-forking needs no restart.
+
+**Point your wallet at the fork with chain id 8453, not a custom id.** The maker's EIP-712
+signature commits to `chainId`, so a different id makes `swapSingle` fail signature
+recovery. Add a network with RPC `http://127.0.0.1:8545` and chain id `8453`.
+
+## Frontend
+
+`frontend/` is two files and has **no build step** — the backend serves them.
+
+The browser has no web3 library. The server holds the Bebop key (required: it must never
+reach the client), owns the 1 RPS gate, and does every RPC read; `/api/quote` returns
+ready-to-send calldata, and `window.ethereum` is used only to sign and broadcast.
+
+Quotes are fetched **on click only**. A quote is firm for ~60s and caching one to
+re-evaluate later is toxic flow Bebop explicitly bans, so there is no polling and no
+socket — just a countdown that disables the button when it goes stale.
+
+After a quote you get execution price vs oracle, price impact, slippage room (0% on RFQ),
+pre → post health factor, liquidation price and the buffer to it, the resulting position,
+and live borrow/supply APY from the market's IRM.
+
+**Positions live at clone addresses, not your wallet**, so Morpho's own UI won't show
+them. `/api/positions` scans the factory's first few indices per market and returns
+anything with collateral or debt. It refreshes on load, on demand, and after an open.
+
+## Contracts
+
+One `Position` clone per position. It has to be a contract, and it has to be *this*
+contract, because three roles collapse onto one address: the Bebop taker
+(`BebopSettlement.swapSingle` has no taker-signature parameter, so `msg.sender` **is** the
+authorization), the flash borrower, and the Morpho account holder.
+
+Why a clone rather than authorizing a shared manager over the user's own Morpho account:
+**`Morpho.setAuthorization` is global across every market**, so a manager would gain power
+over any unrelated Morpho position the user holds.
+
+Open, in one transaction: flash the borrowed leg from Morpho → swap it to collateral via
+Bebop → supply the **full realized** collateral balance → borrow exactly the flash amount
+→ repay. Morpho charges zero flash fee, so there is no premium rounding to get wrong.
+
+Reduce covers partial close, deleverage and full close in one mode, debt-first inside the
+flash window so Morpho never sees an under-collateralised intermediate state.
+
+### Executing calldata we didn't build
+
+Safety comes from bounds, not trust:
+
+1. `target` is allow-listed to Bebop's router and settlement contracts.
+2. The sell approval is exactly `maxSell` and is reset to 0 immediately.
+3. Success is judged by token balance **deltas**, never by the return value.
+
+Together those make a hostile `approvalTarget` unprofitable: the most it can take is
+`maxSell`, and taking it leaves `bought` below `minOut`, which reverts everything. That
+matters because `BebopRouter.swap` accepts arbitrary `Hook[]`.
+`test_greedyVenueCaughtByMinOut` is the proof.
+
+`minHealthFactor` is asserted as a **postcondition** on every action. Without it, an
+under-delivering fill silently pushes the shortfall into the user's debt.
 
 ## Bebop
 
@@ -123,13 +205,54 @@ to `unknown`. Gitignored; regenerate after `forge build`.
 `bebop-docs` → https://docs.bebop.xyz/mcp, `bun-docs` → https://bun.sh/docs/mcp.
 Approve them when Claude Code prompts at session start, or run `/mcp`.
 
+## Verified on a fork
+
+- `MorphoReentrancy.t.sol` — the load-bearing assumption: `supplyCollateral` + `borrow`
+  succeed **inside** `onMorphoFlashLoan`. Also measures the `repay(shares)` asset round-up,
+  which is exactly **1 wei**, and is why a full-close flash needs a small buffer.
+- `Position.t.sol` — 22 tests. 3x open lands at HF 1.29; a proportional partial close
+  leaves HF **unchanged**; full close by shares leaves zero debt and zero collateral;
+  positive slippage reaches the position instead of being stranded; all guards fire.
+- `scripts/e2e-open.ts` — deploys the factory, predicts the position address, fetches a
+  **real** Bebop quote for that address, and executes.
+
+### Why RFQ replays on a fork and JAM doesn't
+
+Nothing about Bebop RFQ is on-chain price discovery. `/pmm/v3/quote` is an HTTPS call to
+Bebop's servers; a real market maker signs a `SingleOrder` struct, and we get back
+`swapSingle(order, makerSignature, filledTakerAmount)` calldata for BebopSettlement.
+
+Settling that on a fork works because the fork is a byte-for-byte copy of Base: the real
+BebopSettlement bytecode, the maker's real inventory, their real approval to the
+settlement contract, and an unconsumed `maker_nonce`. Settlement verifies a signature
+(pure crypto), checks `expiry` against `block.timestamp`, and does two `transferFrom`s.
+No real funds move — the maker's forked balance is spent, their mainnet balance is not.
+
+Three things must hold: chain id **8453** (it's in the EIP-712 domain), execution within
+the ~60s expiry, and no `vm.warp` past it.
+
+JAM is the opposite. A JAM quote embeds one solver's live execution route against pools
+and their own inventory, computed at a specific mainnet moment. Replay it on a fork and
+you get `MinimalOutputBalanceViolation` inside `InteractionsFailed`. RFQ has no
+interactions to go stale, which is exactly why it is the v1 venue.
+
 ## Not built yet
 
-No contracts, no execution, no signing. `POST /api/quote` is a pure preview: it prices
-the swap against real Morpho market state and projects the resulting health factor off
-Bebop's **minimum** output, so the number it shows is worst-case.
+- **Gasless / relayer.** The `Action` struct is already the EIP-712 payload shape, and it
+  deliberately binds **economic bounds, not calldata** — a quote is fetched seconds before
+  execution by whoever submits, so binding `swap` into a signature would make relaying
+  impossible. v2 adds `executeSigned(Action, nonce, sig)` additively; no field in `Action`
+  changes. A relayer's only degree of freedom is price improvement above `minOut`.
+- **HF keeper / stop-loss.** Needs the relayer path. There is no public orderbook here, so
+  the trustless stop that CoW got for free becomes a real service.
+- **`partialFillOffset` patching** for full-close dust. The on-chain patch is a single
+  32-byte write at `4 + offset*32`. Implement when a fork test actually shows drift.
+- **Mainnet.** 1–5 USDC of equity at 2x, then keep a `PROVEN.md` with a tx hash per action.
 
-Opening a position needs a Solidity contract that flashloans, supplies collateral,
-borrows, and settles the Bebop `tx` atomically. That's when
-`forge install morpho-org/morpho-blue` earns its place — the fork tests use minimal
-inline interfaces until then.
+### Open questions for Bebop
+
+1. Register the `Position` implementation and `PositionFactory` addresses (their docs say
+   contract takers are screened).
+2. Is `origin_address` mandatory for our integration profile?
+3. Per-key `/quote` rate limit, and is it per chain? (We gate at 1 RPS.)
+4. Is `expiry_type=short` (3s) viable for a keeper-driven stop, or stay on the 60s window?

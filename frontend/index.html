@@ -1,0 +1,194 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>bebop × morpho — leveraged positions</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13'>%E2%9A%A1</text></svg>">
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #fbfbfa;      --panel: #fff;      --line: #e4e4e0;
+    --ink: #1a1a18;     --dim: #78786f;     --faint: #a3a39a;
+    --accent: #3d5afe;  --good: #12855b;    --warn: #b06d00;   --bad: #c0392b;
+    --radius: 10px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #14140f;    --panel: #1c1c18;   --line: #2e2e28;
+      --ink: #eceae2;   --dim: #9a9a8f;     --faint: #6a6a60;
+      --accent: #8fa2ff; --good: #4ecb8e;   --warn: #e0a33c;   --bad: #ff7b6b;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: var(--bg); color: var(--ink);
+    font: 14px/1.5 ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+  }
+  .num, code, input, select { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  header {
+    display: flex; align-items: center; gap: 1rem; flex-wrap: wrap;
+    padding: .85rem 1.25rem; border-bottom: 1px solid var(--line); background: var(--panel);
+    position: sticky; top: 0; z-index: 5;
+  }
+  header h1 { font-size: .95rem; margin: 0; font-weight: 600; letter-spacing: -.01em; }
+  header h1 span { color: var(--faint); font-weight: 400; }
+  .spacer { flex: 1; }
+  .badge {
+    font-size: .72rem; padding: .2rem .5rem; border-radius: 99px;
+    border: 1px solid var(--line); color: var(--dim); white-space: nowrap;
+  }
+  .badge.ok { color: var(--good); border-color: color-mix(in srgb, var(--good) 35%, transparent); }
+  .badge.bad { color: var(--bad); border-color: color-mix(in srgb, var(--bad) 35%, transparent); }
+
+  main { max-width: 1180px; margin: 0 auto; padding: 1.25rem; display: grid; gap: 1.25rem; }
+  .cols { display: grid; grid-template-columns: minmax(300px, 380px) 1fr; gap: 1.25rem; align-items: start; }
+  @media (max-width: 860px) { .cols { grid-template-columns: 1fr; } }
+
+  .panel { background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius); }
+  .panel > h2 {
+    font-size: .78rem; text-transform: uppercase; letter-spacing: .07em; color: var(--dim);
+    margin: 0; padding: .8rem 1rem; border-bottom: 1px solid var(--line); font-weight: 600;
+    display: flex; align-items: center; gap: .6rem;
+  }
+  .panel > h2 .spacer { flex: 1; }
+  .body { padding: 1rem; }
+
+  label { display: block; font-size: .75rem; color: var(--dim); margin-bottom: .3rem; }
+  .field { margin-bottom: .85rem; }
+  input, select {
+    width: 100%; padding: .5rem .6rem; font-size: .88rem; border-radius: 7px;
+    border: 1px solid var(--line); background: var(--bg); color: var(--ink);
+  }
+  input:focus, select:focus { outline: 2px solid color-mix(in srgb, var(--accent) 45%, transparent); outline-offset: -1px; }
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: .7rem; }
+  .suffix { position: relative; }
+  .suffix input { padding-right: 3.2rem; }
+  .suffix span { position: absolute; right: .6rem; top: 50%; transform: translateY(-50%); color: var(--faint); font-size: .8rem; }
+
+  input[type=range] { padding: 0; accent-color: var(--accent); }
+  .lev-head { display: flex; justify-content: space-between; align-items: baseline; margin-bottom: .3rem; }
+  .lev-head b { font-size: 1.05rem; font-variant-numeric: tabular-nums; }
+
+  button {
+    width: 100%; padding: .6rem; font-size: .88rem; font-weight: 600; cursor: pointer;
+    border-radius: 7px; border: 1px solid transparent; background: var(--accent); color: #fff;
+  }
+  button:hover:not(:disabled) { filter: brightness(1.08); }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  button.ghost { background: transparent; border-color: var(--line); color: var(--ink); }
+  button.small { width: auto; padding: .3rem .6rem; font-size: .75rem; font-weight: 500; }
+
+  .empty { padding: 3rem 1rem; text-align: center; color: var(--faint); font-size: .85rem; }
+
+  /* Fixed 2x2 rather than auto-fit: four sections across three auto-fit columns leaves one
+     orphaned and the rest half-empty. Two wide columns also stop labels wrapping. */
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: .1rem 1.8rem; }
+  @media (max-width: 620px) { .grid { grid-template-columns: 1fr; } }
+  .kv { display: flex; justify-content: space-between; gap: 1rem; padding: .3rem 0; border-bottom: 1px dotted var(--line); }
+  .kv:last-child { border-bottom: 0; }
+  .kv .k { color: var(--dim); font-size: .8rem; }
+  .kv .v { font-variant-numeric: tabular-nums; font-size: .84rem; text-align: right; }
+  .sub { font-size: .78rem; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; margin: 1.1rem 0 .4rem; font-weight: 600; }
+  .sub:first-child { margin-top: 0; }
+
+  .good { color: var(--good); } .warn { color: var(--warn); } .bad { color: var(--bad); }
+  .arrow { color: var(--faint); margin: 0 .35rem; }
+
+  .hero { display: flex; align-items: baseline; gap: .5rem; flex-wrap: wrap; margin-bottom: .9rem; }
+  .hero .big { font-size: 1.5rem; font-weight: 600; font-variant-numeric: tabular-nums; }
+
+  table { width: 100%; border-collapse: collapse; font-size: .83rem; }
+  th { text-align: right; font-size: .72rem; text-transform: uppercase; letter-spacing: .05em; color: var(--dim); font-weight: 600; padding: .45rem .6rem; border-bottom: 1px solid var(--line); }
+  th:first-child, td:first-child { text-align: left; }
+  td { padding: .5rem .6rem; border-bottom: 1px solid var(--line); text-align: right; font-variant-numeric: tabular-nums; }
+  tr:last-child td { border-bottom: 0; }
+  .mono-dim { color: var(--faint); font-size: .72rem; }
+
+  .msg { padding: .65rem .8rem; border-radius: 7px; font-size: .82rem; margin-bottom: .9rem; word-break: break-word; }
+  .msg.err { background: color-mix(in srgb, var(--bad) 12%, transparent); color: var(--bad); }
+  .msg.info { background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent); }
+  .actions { display: grid; gap: .5rem; margin-top: 1.1rem; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>bebop <span>×</span> morpho <span>— leveraged positions</span></h1>
+  <div class="spacer"></div>
+  <span class="badge" id="chainBadge">…</span>
+  <span class="badge" id="bebopBadge">…</span>
+  <span class="badge" id="factoryBadge">…</span>
+  <button class="small ghost" id="connect" style="width:auto">Connect wallet</button>
+</header>
+
+<main>
+  <div class="cols">
+    <section class="panel">
+      <h2>Open a position</h2>
+      <div class="body">
+        <div id="formMsg"></div>
+
+        <div class="field">
+          <label for="market">Market</label>
+          <select id="market"></select>
+        </div>
+
+        <div class="field">
+          <label for="api">Liquidity venue</label>
+          <select id="api">
+            <option value="pmm">RFQ — firm price, 0% slippage</option>
+            <option value="jam">Aggregation — solver auction</option>
+          </select>
+        </div>
+
+        <div class="field">
+          <label for="equity">Equity <span id="equitySym" class="mono-dim"></span></label>
+          <div class="suffix">
+            <input id="equity" value="1000" inputmode="decimal">
+            <span id="equitySuffix"></span>
+          </div>
+        </div>
+
+        <div class="field">
+          <div class="lev-head">
+            <label for="leverage" style="margin:0">Leverage</label>
+            <b><span id="levVal">3.0</span>×</b>
+          </div>
+          <input type="range" id="leverage" min="1.1" max="5" step="0.1" value="3">
+          <div class="mono-dim" style="display:flex;justify-content:space-between;margin-top:.2rem">
+            <span>1.1×</span><span id="levMax">max —</span>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="field">
+            <label for="slippage">Max slippage</label>
+            <div class="suffix"><input id="slippage" value="0.5" inputmode="decimal"><span>%</span></div>
+          </div>
+          <div class="field">
+            <label for="minHf">Min health factor</label>
+            <input id="minHf" value="1.05" inputmode="decimal">
+          </div>
+        </div>
+
+        <button id="getQuote">Get quote</button>
+      </div>
+    </section>
+
+    <section class="panel">
+      <h2>Quote <div class="spacer"></div><span class="badge" id="expiryBadge" hidden></span></h2>
+      <div id="quoteBody"><div class="empty">Set your parameters and get a quote.<br>Nothing is fetched until you click.</div></div>
+    </section>
+  </div>
+
+  <section class="panel">
+    <h2>Your positions <div class="spacer"></div><button class="small ghost" id="refreshPos" style="width:auto">Refresh</button></h2>
+    <div id="positionsBody"><div class="empty">Connect a wallet to load positions.</div></div>
+  </section>
+</main>
+
+<script type="module" src="/app.js"></script>
+</body>
+</html>

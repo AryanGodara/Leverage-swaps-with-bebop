@@ -1,0 +1,345 @@
+/**
+ * No web3 library, on purpose.
+ *
+ * The server holds the Bebop key, owns the 1 RPS gate, and does every RPC read, so the
+ * browser only needs EIP-1193 (window.ethereum) to sign and broadcast. /api/quote returns
+ * ready-to-send calldata; nothing here builds a transaction.
+ *
+ * Quotes are fetched on click only. A Bebop quote is firm for ~60s and caching one to
+ * re-evaluate later is toxic flow their docs explicitly ban, so there is no polling and no
+ * socket — just a countdown that disables the button when the quote goes stale.
+ */
+
+const $ = (id) => document.getElementById(id);
+const CHAIN_ID = 8453;
+
+let cfg = null;
+let account = null;
+let quote = null;
+let expiryTimer = null;
+
+// ---------------------------------------------------------------- formatting
+
+const nf = (min, max) => new Intl.NumberFormat("en-US", { minimumFractionDigits: min, maximumFractionDigits: max });
+const num = (v, dp = 4) => (v == null || Number.isNaN(v) ? "—" : nf(Math.min(dp, 2), dp).format(v));
+const usd = (v) => (v == null ? "—" : nf(2, 2).format(v));
+const pct = (v, dp = 2) => (v == null ? "—" : `${nf(dp, dp).format(v * 100)}%`);
+const short = (a) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : "—");
+
+/** Health-factor colour. Below ~1.15 a modest price move liquidates you. */
+function hfClass(hf) {
+  if (hf == null || hf === "Infinity") return "";
+  const v = Number(hf);
+  return v >= 1.5 ? "good" : v >= 1.15 ? "warn" : "bad";
+}
+const hfText = (hf) => (hf == null ? "—" : hf === "Infinity" ? "∞" : num(Number(hf), 3));
+
+const kv = (k, v, cls = "") => `<div class="kv"><span class="k">${k}</span><span class="v ${cls}">${v}</span></div>`;
+
+function msg(el, text, kind = "err") {
+  el.innerHTML = text ? `<div class="msg ${kind}">${text}</div>` : "";
+}
+
+// ---------------------------------------------------------------- wallet
+
+async function eth(method, params = []) {
+  if (!window.ethereum) throw new Error("No injected wallet found. Install MetaMask or Rabby.");
+  return window.ethereum.request({ method, params });
+}
+
+async function connect() {
+  const [addr] = await eth("eth_requestAccounts");
+  account = addr;
+  const chainId = parseInt(await eth("eth_chainId"), 16);
+  if (chainId !== CHAIN_ID) {
+    // The local fork also reports 8453, so this catches a genuinely wrong network.
+    throw new Error(`Wallet is on chain ${chainId}; switch to Base (${CHAIN_ID}). For a local fork add a network with RPC http://127.0.0.1:8545 and chain id ${CHAIN_ID}.`);
+  }
+  $("connect").textContent = short(addr);
+  await loadPositions();
+}
+
+/** Send a tx and wait for the receipt. Polling beats a socket for a handful of txs. */
+async function send(tx, label) {
+  const hash = await eth("eth_sendTransaction", [{ from: account, to: tx.to, data: tx.data }]);
+  for (let i = 0; i < 120; i++) {
+    const r = await eth("eth_getTransactionReceipt", [hash]);
+    if (r) {
+      if (BigInt(r.status) === 0n) throw new Error(`${label} reverted (${hash})`);
+      return hash;
+    }
+    await new Promise((r) => setTimeout(r, 1000));
+  }
+  throw new Error(`${label} not mined within 120s (${hash})`);
+}
+
+// ---------------------------------------------------------------- config
+
+async function loadConfig() {
+  cfg = await (await fetch("/api/config")).json();
+
+  $("chainBadge").textContent = cfg.blockNumber
+    ? `${cfg.chain}${cfg.isLocalFork ? " fork" : ""} · block ${cfg.blockNumber}`
+    : "RPC unreachable";
+  $("chainBadge").className = `badge ${cfg.blockNumber ? "ok" : "bad"}`;
+
+  $("bebopBadge").textContent = cfg.hasApiKey ? `bebop: ${cfg.bebopSource || "authed"}` : "bebop: no key";
+  $("bebopBadge").className = `badge ${cfg.hasApiKey ? "ok" : "bad"}`;
+  if (!cfg.hasApiKey) $("api").value = "jam";
+
+  $("factoryBadge").textContent = cfg.factory ? `factory ${short(cfg.factory)}` : "no factory";
+  $("factoryBadge").className = `badge ${cfg.factory ? "ok" : "bad"}`;
+
+  $("market").innerHTML = cfg.markets
+    .map((m) => `<option value="${m.name}">${m.name} — lltv ${m.lltv} · max ${num(m.maxLeverage, 2)}×</option>`)
+    .join("");
+  syncMarket();
+
+  if (!cfg.factory) {
+    msg($("formMsg"), "No PositionFactory deployed. Run <code>make anvil</code> then <code>make deploy-local</code>.", "info");
+  }
+}
+
+/** Leverage ceiling is 1/(1-lltv); past it a position opens already liquidatable. */
+function syncMarket() {
+  const m = cfg.markets.find((x) => x.name === $("market").value);
+  if (!m) return;
+  const max = Math.floor((m.maxLeverage - 0.1) * 10) / 10;
+  const lev = $("leverage");
+  lev.max = String(max);
+  if (Number(lev.value) > max) lev.value = String(max);
+  $("levMax").textContent = `max ${num(m.maxLeverage, 2)}×`;
+  $("equitySuffix").textContent = m.loan;
+  $("equitySym").textContent = `— you supply ${m.loan}, long ${m.collateral}`;
+  syncLev();
+}
+const syncLev = () => ($("levVal").textContent = Number($("leverage").value).toFixed(1));
+
+// ---------------------------------------------------------------- quote
+
+async function getQuote() {
+  const btn = $("getQuote");
+  msg($("formMsg"), "");
+  if (!account) return msg($("formMsg"), "Connect a wallet first.");
+
+  btn.disabled = true;
+  btn.textContent = "Quoting…";
+  clearInterval(expiryTimer);
+
+  try {
+    const res = await fetch("/api/quote", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        market: $("market").value,
+        api: $("api").value,
+        equity: $("equity").value,
+        leverage: Number($("leverage").value),
+        maxSlippage: Number($("slippage").value),
+        minHealthFactor: Number($("minHf").value),
+        owner: account,
+        index: 0,
+      }),
+    });
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error || "quote failed");
+    quote = body;
+    renderQuote();
+  } catch (e) {
+    quote = null;
+    $("quoteBody").innerHTML = `<div class="empty">No quote.</div>`;
+    $("expiryBadge").hidden = true;
+    msg($("formMsg"), e.message);
+  } finally {
+    btn.disabled = false;
+    btn.textContent = "Get quote";
+  }
+}
+
+function renderQuote() {
+  const { market: m, swap: s, health: h, position: p, tx } = quote;
+  const drop = h.priceDropToLiquidation;
+
+  $("quoteBody").innerHTML = `
+    <div class="body">
+      <div class="hero">
+        <span class="big">${num(s.sell, 2)}</span><span class="mono-dim">${m.loanSymbol}</span>
+        <span class="arrow">→</span>
+        <span class="big">${num(s.minOut, 6)}</span><span class="mono-dim">${m.collateralSymbol}</span>
+      </div>
+
+      <div class="grid">
+        <div>
+          <div class="sub">Execution</div>
+          ${kv("Price", `${usd(s.executionPrice)} ${m.loanSymbol}`)}
+          ${kv("Oracle price", `${usd(m.oraclePrice)} ${m.loanSymbol}`)}
+          ${kv("vs oracle", pct(s.executionPrice / m.oraclePrice - 1, 3), s.executionPrice > m.oraclePrice ? "warn" : "good")}
+          ${kv("Price impact", s.priceImpact == null ? "—" : pct(s.priceImpact, 4))}
+          ${kv("Slippage room", s.slippageRoom === 0 ? '<span class="good">0% (firm)</span>' : pct(s.slippageRoom / 100, 3))}
+          ${kv("Expected out", `${num(s.expected, 6)} ${m.collateralSymbol}`)}
+          ${kv("Guaranteed out", `${num(s.minOut, 6)} ${m.collateralSymbol}`)}
+        </div>
+
+        <div>
+          <div class="sub">Health</div>
+          ${kv("Health factor", `<span class="${hfClass(h.preHf)}">${hfText(h.preHf)}</span><span class="arrow">→</span><span class="${hfClass(h.postHf)}">${hfText(h.postHf)}</span>`)}
+          ${kv("Min accepted", num(h.minHf, 2))}
+          ${kv("LLTV", pct(m.lltv, 0))}
+          ${kv("Liquidation price", `${usd(h.liquidationPrice)} ${m.loanSymbol}`)}
+          ${kv("Buffer to liq.", drop == null ? "—" : pct(drop, 1), drop != null && drop < 0.15 ? "bad" : drop != null && drop < 0.3 ? "warn" : "good")}
+        </div>
+
+        <div>
+          <div class="sub">Position after</div>
+          ${kv("Collateral", `${num(h.postCollateral, 6)} ${m.collateralSymbol}`)}
+          ${kv("Debt", `${usd(h.postDebt)} ${m.loanSymbol}`)}
+          ${kv("Exposure", `${usd(h.exposure)} ${m.loanSymbol}`)}
+          ${kv("Equity", `${usd(h.equity)} ${m.loanSymbol}`)}
+          ${kv("Leverage", `${num(h.exposure / h.equity, 2)}×`)}
+        </div>
+
+        <div>
+          <div class="sub">Market</div>
+          ${kv("Borrow APY", pct(m.borrowApy), m.borrowApy > 0.15 ? "warn" : "")}
+          ${kv("Supply APY", pct(m.supplyApy))}
+          ${kv("Utilisation", pct(m.utilization, 1))}
+          ${kv("Free liquidity", `${usd(m.liquidity)} ${m.loanSymbol}`)}
+          ${kv("Max leverage", `${num(m.maxLeverage, 2)}×`)}
+        </div>
+      </div>
+
+      <div class="sub">Routing</div>
+      ${kv("Position", `<code class="mono-dim">${p.address}</code>`)}
+      ${kv("Venue", `<code class="mono-dim">${s.venue}</code>`)}
+      ${kv("Approval target", `<code class="mono-dim">${s.approvalTarget}</code>`)}
+      ${kv("Quote id", `<code class="mono-dim">${s.quoteId}</code>`)}
+
+      ${s.warnings?.length ? `<div class="msg err" style="margin-top:.9rem">${s.warnings.map((w) => w.message).join("<br>")}</div>` : ""}
+
+      <div class="actions">
+        <div id="txMsg"></div>
+        ${tx.approve ? `<button class="ghost" id="approveBtn">Approve ${num(h.equity, 2)} ${m.loanSymbol}</button>` : ""}
+        <button id="openBtn">Open ${num(h.exposure / h.equity, 1)}× position</button>
+      </div>
+    </div>`;
+
+  if (tx.approve) $("approveBtn").onclick = () => runTx(tx.approve, "Approval", false);
+  $("openBtn").onclick = () => runTx(tx.open, "Open", true);
+
+  startCountdown();
+}
+
+/** A quote is dead at `expiry`; the contract also carries it as `deadline`. */
+function startCountdown() {
+  const badge = $("expiryBadge");
+  badge.hidden = false;
+  const tick = () => {
+    const left = quote.swap.expiry - Math.floor(Date.now() / 1000);
+    if (left <= 0) {
+      clearInterval(expiryTimer);
+      badge.textContent = "expired — re-quote";
+      badge.className = "badge bad";
+      const b = $("openBtn");
+      if (b) { b.disabled = true; b.textContent = "Quote expired"; }
+      return;
+    }
+    badge.textContent = `expires in ${left}s`;
+    badge.className = `badge ${left < 15 ? "bad" : "ok"}`;
+  };
+  tick();
+  expiryTimer = setInterval(tick, 1000);
+}
+
+async function runTx(tx, label, isOpen) {
+  const out = $("txMsg");
+  const btn = isOpen ? $("openBtn") : $("approveBtn");
+  const original = btn.textContent;
+  btn.disabled = true;
+  btn.textContent = `${label}…`;
+  try {
+    const hash = await send(tx, label);
+    msg(out, `${label} confirmed: <code>${hash}</code>`, "info");
+    if (isOpen) {
+      clearInterval(expiryTimer);
+      $("expiryBadge").hidden = true;
+      await loadPositions();
+    } else {
+      btn.remove();
+    }
+  } catch (e) {
+    msg(out, e.message);
+    btn.disabled = false;
+    btn.textContent = original;
+  }
+}
+
+// ---------------------------------------------------------------- positions
+
+async function loadPositions() {
+  const el = $("positionsBody");
+  if (!account) return (el.innerHTML = `<div class="empty">Connect a wallet to load positions.</div>`);
+  el.innerHTML = `<div class="empty">Loading…</div>`;
+
+  try {
+    const res = await fetch(`/api/positions?owner=${account}`);
+    const body = await res.json();
+    if (!res.ok) throw new Error(body.error);
+
+    if (!body.positions.length) {
+      el.innerHTML = `<div class="empty">No open positions.<br><span class="mono-dim">Positions live at clone addresses owned by you, not at your wallet — Morpho's UI won't show them.</span></div>`;
+      return;
+    }
+
+    el.innerHTML = `<table>
+      <thead><tr>
+        <th>Market</th><th>Collateral</th><th>Debt</th><th>Exposure</th>
+        <th>Leverage</th><th>LTV</th><th>Health</th><th>Liq. price</th>
+      </tr></thead>
+      <tbody>${body.positions
+        .map(
+          (p) => `<tr>
+          <td>${p.market}<div class="mono-dim">#${p.index} ${short(p.address)}</div></td>
+          <td>${num(p.collateral, 6)}<div class="mono-dim">${p.collateralSymbol}</div></td>
+          <td>${usd(p.debt)}<div class="mono-dim">${p.loanSymbol}</div></td>
+          <td>${usd(p.exposure)}<div class="mono-dim">eq ${usd(p.equity)}</div></td>
+          <td>${p.leverage == null ? "—" : num(p.leverage, 2) + "×"}</td>
+          <td>${pct(p.ltv, 1)}<div class="mono-dim">of ${pct(p.lltv, 0)}</div></td>
+          <td class="${hfClass(p.healthFactor)}">${hfText(p.healthFactor)}</td>
+          <td>${usd(p.liquidationPrice)}<div class="mono-dim">now ${usd(p.oraclePrice)}</div></td>
+        </tr>`,
+        )
+        .join("")}</tbody></table>`;
+  } catch (e) {
+    el.innerHTML = `<div class="body"><div class="msg err">${e.message}</div></div>`;
+  }
+}
+
+// ---------------------------------------------------------------- wiring
+
+const guard = (fn) => async () => {
+  try {
+    await fn();
+  } catch (e) {
+    msg($("formMsg"), e.message);
+  }
+};
+
+$("connect").onclick = guard(connect);
+$("getQuote").onclick = getQuote;
+$("refreshPos").onclick = loadPositions;
+$("market").onchange = syncMarket;
+$("leverage").oninput = syncLev;
+
+window.ethereum?.on?.("accountsChanged", () => location.reload());
+window.ethereum?.on?.("chainChanged", () => location.reload());
+
+await loadConfig();
+// Reconnect silently if the wallet is already authorised for this origin.
+if (window.ethereum) {
+  const [addr] = await eth("eth_accounts");
+  if (addr) {
+    account = addr;
+    $("connect").textContent = short(addr);
+    await loadPositions();
+  }
+}
