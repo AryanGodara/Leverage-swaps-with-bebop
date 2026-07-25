@@ -68,7 +68,13 @@ frontend:
 
 ## Real Bebop quote executed against the fork, no browser involved.
 e2e: build
-	bun scripts/e2e-open.ts --api pmm --leverage 3 --equity 1000
+	RPC_URL=$(FORK_RPC) bun scripts/e2e-open.ts --api pmm --leverage 3 --equity 1000
+
+## Same trip the browser takes: POST /api/quote, then broadcast the calldata the server
+## returns. Needs `make dev-fork` running. Catches server bugs e2e can't.
+##   make e2e-ui [MARKET=cbBTC/USDC] [EQUITY=2500] [LEVERAGE=3]
+e2e-ui:
+	bun scripts/e2e-ui.ts
 
 clean:
 	rm -rf node_modules contracts/lib contracts/out contracts/cache src/abis.generated.ts

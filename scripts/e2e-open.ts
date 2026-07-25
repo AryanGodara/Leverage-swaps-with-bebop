@@ -27,7 +27,7 @@ import {
 import { privateKeyToAccount } from "viem/accounts";
 import { base } from "viem/chains";
 import { PositionFactoryAbi, PositionFactoryBytecode } from "../src/abis.generated";
-import { MORPHO, MORPHO_MARKETS, tokenAt, env } from "../src/config";
+import { MORPHO, MORPHO_MARKETS, tokenAt, env, factoryAddress } from "../src/config";
 import { quote, minOut, secondsToExpiry, type BebopApi } from "../src/bebop";
 import { marketId, ORACLE_PRICE_SCALE, morphoAbi, morphoOracleAbi } from "../src/morpho";
 
@@ -99,15 +99,24 @@ console.log(`equity      ${equityHuman} ${loan.symbol}   leverage ${leverage}x  
 
 // ---------------------------------------------------------------- 1. deploy factory
 
-const deployHash = await wallet.deployContract({
-  abi: PositionFactoryAbi,
-  bytecode: PositionFactoryBytecode as Hex,
-  args: [MORPHO.base.morpho, VENUES[api].router, VENUES[api].settlement],
-});
-const deployed = await pub.waitForTransactionReceipt({ hash: deployHash });
-const factory = deployed.contractAddress;
-if (!factory) die("factory deployment produced no address");
-console.log(`factory     ${factory}`);
+// Reuse the factory `make deploy-local` deployed, so positions opened here show up in the
+// UI. Its allow-list is the RFQ venue pair, so --api jam still needs its own deployment.
+const existing = api === "pmm" ? factoryAddress() : null;
+let factory: Address;
+if (existing && (await pub.getCode({ address: existing }))) {
+  factory = existing;
+  console.log(`factory     ${factory}  (reusing .factory.local)`);
+} else {
+  const deployHash = await wallet.deployContract({
+    abi: PositionFactoryAbi,
+    bytecode: PositionFactoryBytecode as Hex,
+    args: [MORPHO.base.morpho, VENUES[api].router, VENUES[api].settlement],
+  });
+  const receipt = await pub.waitForTransactionReceipt({ hash: deployHash });
+  if (!receipt.contractAddress) die("factory deployment produced no address");
+  factory = receipt.contractAddress;
+  console.log(`factory     ${factory}  (freshly deployed)`);
+}
 
 const position = await pub.readContract({
   address: factory,
