@@ -34,7 +34,7 @@ test:
 
 # One RPC_URL in .env (keyed endpoint) is the single upstream. `dev-fork` is the only
 # thing that points at anvil, so tests and scripts keep reading real Base.
-.PHONY: anvil deploy-local build backend frontend dev dev-fork fund e2e
+.PHONY: anvil deploy deploy-local build backend frontend dev dev-fork fund e2e e2e-ui
 FORK_RPC := http://127.0.0.1:8545
 
 anvil:
@@ -47,16 +47,32 @@ build:
 
 ## Deploy PositionFactory to the fork and write .factory.local (the server reads it live).
 deploy-local: build
-	RPC_URL=$(FORK_RPC) bun scripts/deploy-local.ts
+	RPC_URL=$(FORK_RPC) bun scripts/deploy.ts
+
+## Deploy to REAL Base with real funds. Gated so it cannot happen by tab-completion.
+deploy: build
+	@[ "$(CONFIRM)" = "yes" ] || { \
+	  echo ""; \
+	  echo "  This deploys PositionFactory to Base MAINNET and spends real ETH."; \
+	  echo "  The contracts are unaudited. Start with 1-5 USDC at 2x."; \
+	  echo ""; \
+	  echo "  Re-run:  make deploy CONFIRM=yes"; \
+	  echo ""; \
+	  exit 1; }
+	bun scripts/deploy.ts
 
 ## API + UI on one port, reading real Base. The frontend is static ES modules served by
 ## the backend — no bundler, no separate process, no CORS.
+#
+# --watch, not --hot. --hot swaps modules in place and keeps live state, which for this
+# server means the 1 RPS queue and the viem client survive a reload; after a few edits the
+# process wedges and every request hangs. --watch restarts clean.
 backend dev:
-	bun --hot src/server.ts
+	bun --watch src/server.ts
 
 ## Same, but reading the local anvil fork. Use this one for end-to-end testing.
 dev-fork:
-	RPC_URL=$(FORK_RPC) bun --hot src/server.ts
+	RPC_URL=$(FORK_RPC) bun --watch src/server.ts
 
 ## Send USDC to an address on the fork so Approve/Open can actually run.
 ##   make fund TO=0xYourWallet [AMOUNT=5000]

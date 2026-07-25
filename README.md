@@ -68,6 +68,28 @@ re-forking needs no restart.
 signature commits to `chainId`, so a different id makes `swapSingle` fail signature
 recovery. Add a network with RPC `http://127.0.0.1:8545` and chain id `8453`.
 
+The app switches the wallet for you (`wallet_switchEthereumChain`, falling back to
+`wallet_addEthereumChain`) using the EIP-3085 descriptor the server publishes at
+`/api/config`. The frontend holds no chain constants at all.
+
+Matching chain id is not sufficient on a fork, though: wallets ship Base 8453 pointed at
+the *public* RPC, so a switch can succeed while the wallet still talks to mainnet — and
+you'd sign real transactions against a factory that only exists locally. `ensureChain()`
+therefore compares the wallet's block height against the server's and refuses to continue
+if they diverge. Every wallet action funnels through it, so nothing can skip the check.
+
+## Going on-chain
+
+```bash
+make deploy CONFIRM=yes     # real Base, real gas; refuses without CONFIRM
+```
+
+Put the printed `FACTORY_ADDRESS=` in `.env`, restart, and run `make dev`. The contracts
+are **unaudited** — start with 1–5 USDC at 2x and keep a `PROVEN.md` of tx hashes.
+
+`scripts/deploy.ts` serves both targets; local and mainnet differ only in which RPC and
+key, not in what they do.
+
 ## Frontend
 
 `frontend/` is two files and has **no build step** — the backend serves them.
@@ -87,6 +109,11 @@ and live borrow/supply APY from the market's IRM.
 **Positions live at clone addresses, not your wallet**, so Morpho's own UI won't show
 them. `/api/positions` scans the factory's first few indices per market and returns
 anything with collateral or debt. It refreshes on load, on demand, and after an open.
+
+Each row has a **verify** toggle that prints `cast` one-liners reproducing every number in
+it, straight off the chain. The commands are built server-side because deriving a market
+id means `keccak256(abi.encode(MarketParams))`, and the browser has no crypto library and
+needs none.
 
 ## Contracts
 
