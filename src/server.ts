@@ -123,7 +123,13 @@ async function context(b: QuoteBody) {
   const owner = getAddress(b.owner);
 
   const factory = factoryAddress();
-  if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
+  if (!factory) {
+    throw new Error(
+      isLocalFork
+        ? "no PositionFactory on this fork — run `make deploy-local`"
+        : "no PositionFactory on Base — run `make deploy CONFIRM=yes`, then set FACTORY_ADDRESS in .env and restart",
+    );
+  }
 
   const index = BigInt(b.index ?? 0);
   // The maker signs over taker_address, so the position address must be known first.
@@ -640,7 +646,7 @@ const server = Bun.serve({
         if (!raw || !isAddress(raw)) throw new Error("owner query param must be an address");
         const owner = getAddress(raw); // wallets hand us lowercase
         const factory = factoryAddress();
-        if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
+        if (!factory) throw new Error(isLocalFork ? "no PositionFactory on this fork — run `make deploy-local`" : "no PositionFactory on Base — see `make deploy`");
 
         const morphoAddress = MORPHO[env.chain as keyof typeof MORPHO]!.morpho;
         const positions = await listPositions(factory, owner);

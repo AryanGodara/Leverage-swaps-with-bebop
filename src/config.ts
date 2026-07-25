@@ -114,9 +114,14 @@ const byAddress = new Map(
  * The PositionFactory address. `make deploy-local` writes .factory.local (gitignored) so a
  * fresh anvil fork doesn't need an env edit and a server restart; FACTORY_ADDRESS wins if
  * set. Read per call rather than cached, so redeploying is picked up live.
+ *
+ * .factory.local is ONLY honoured against a local fork. A fork-deployed factory has no
+ * code on mainnet, so falling back to it after switching RPC_URL would point the UI at an
+ * address that silently isn't there — and every quote would build calldata for nothing.
  */
 export function factoryAddress(): Address | null {
   if (env.factoryAddress) return env.factoryAddress;
+  if (!/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)/.test(env.rpcUrl)) return null;
   try {
     const s = readFileSync(new URL("../.factory.local", import.meta.url), "utf8").trim();
     return isAddress(s) ? s : null;
