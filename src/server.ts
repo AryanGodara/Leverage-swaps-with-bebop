@@ -8,7 +8,7 @@
  */
 import { parseUnits, formatUnits, isAddress, getAddress, encodeFunctionData, erc20Abi, type Address, type Hex } from "viem";
 import { env, CHAINS, MORPHO, MORPHO_MARKETS, tokenAt, factoryAddress, type MarketName } from "./config";
-import { quote, chains, secondsToExpiry, BebopError, type BebopApi } from "./bebop";
+import { quote, chains, secondsToExpiry, BebopError, type BebopApi, type BebopQuote } from "./bebop";
 import {
   getMarketState,
   getOraclePrice,
@@ -54,6 +54,31 @@ function walletChainParams() {
   };
 }
 
+/**
+ * Explicit gas fields on every transaction we hand the wallet.
+ *
+ * MetaMask prices transactions on recognised chains with its own gas API, which knows
+ * real Base and not your fork, so it renders "Network fee: Unavailable" and refuses to
+ * proceed. Supplying gas + fees ourselves means it never has to estimate.
+ *
+ * The limit is a measured constant rather than an estimate: estimating the open would
+ * revert before the ERC-20 approval exists, and an over-sized *limit* costs nothing —
+ * you are billed for gas used, not gas requested.
+ */
+const GAS_LIMIT = { approve: 80_000n, execute: 1_200_000n } as const; // measured: 55k / 435k-620k
+
+async function gasFields(kind: keyof typeof GAS_LIMIT) {
+  const block = await publicClient.getBlock();
+  const base = block.baseFeePerGas ?? 0n;
+  const priority = 1_000_000n; // 0.001 gwei; Base blocks are not contested
+  return {
+    gas: `0x${GAS_LIMIT[kind].toString(16)}`,
+    maxPriorityFeePerGas: `0x${priority.toString(16)}`,
+    // 2x base leaves room for a few blocks of increase before the tx goes stale.
+    maxFeePerGas: `0x${(base * 2n + priority).toString(16)}`,
+  };
+}
+
 /** `cast` one-liners so a position can be verified straight off the chain. */
 function verifyCommands(morpho: Address, id: Hex, position: Address, oracle: Address) {
   const rpc = isLocalFork ? env.rpcUrl : "$RPC_URL";
@@ -73,22 +98,25 @@ function verifyCommands(morpho: Address, id: Hex, position: Address, oracle: Add
 }
 
 type QuoteBody = {
+  mode?: "open" | "close" | "deleverage";
   market: MarketName;
   api: BebopApi;
-  /** Human units of the loan (debt) token — the user's own capital. */
+  /** open: human units of the loan (debt) token — the user's own capital. */
   equity: string;
   leverage: number;
+  /** close/deleverage: share of the position (or of the debt) to unwind, 0 < f <= 1. */
+  fraction?: number;
   maxSlippage: number;
   owner: Address;
   index?: number;
   minHealthFactor?: number;
 };
 
-async function priceOrder(b: QuoteBody) {
+/** Resolve the caller's position address and everything both modes need to read. */
+async function context(b: QuoteBody) {
   const params = MORPHO_MARKETS[b.market];
   if (!params) throw new Error(`unknown market "${b.market}"`);
   if (!isAddress(b.owner)) throw new Error("connect a wallet first");
-  if (!(b.leverage > 1)) throw new Error("leverage must be greater than 1");
 
   // Wallets return accounts lowercased from eth_accounts, and Bebop rejects a non-EIP-55
   // origin_address with `InvalidApiRequest: Origin address not checksummed`.
@@ -97,11 +125,7 @@ async function priceOrder(b: QuoteBody) {
   const factory = factoryAddress();
   if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
 
-  const collateral = tokenAt(params.collateralToken);
-  const loan = tokenAt(params.loanToken);
-  const lltv = Number(params.lltv) / 1e18;
   const index = BigInt(b.index ?? 0);
-
   // The maker signs over taker_address, so the position address must be known first.
   const position = await publicClient.readContract({
     address: factory,
@@ -115,7 +139,231 @@ async function priceOrder(b: QuoteBody) {
     getMarketState(params),
     getPosition(params, position),
   ]);
-  const rates = await getRates(params, state);
+
+  return {
+    params,
+    owner,
+    factory,
+    index,
+    position,
+    price,
+    state,
+    existing,
+    rates: await getRates(params, state),
+    collateral: tokenAt(params.collateralToken),
+    loan: tokenAt(params.loanToken),
+    lltv: Number(params.lltv) / 1e18,
+  };
+}
+type Ctx = Awaited<ReturnType<typeof context>>;
+
+/** Market block of the response. Identical for every mode. */
+function marketBlock(c: Ctx, name: string) {
+  return {
+    name,
+    lltv: c.lltv,
+    collateralSymbol: c.collateral.symbol,
+    loanSymbol: c.loan.symbol,
+    oraclePrice: formatPrice(c.price, c.collateral.decimals, c.loan.decimals),
+    liquidity: Number(formatUnits(c.state.liquidity, c.loan.decimals)),
+    utilization: c.state.utilization,
+    borrowApy: c.rates.borrowApy,
+    supplyApy: c.rates.supplyApy,
+    maxLeverage: 1 / (1 - c.lltv),
+  };
+}
+
+/** Swap block of the response, from a Bebop quote. `sellDec`/`buyDec` follow direction. */
+function swapBlock(q: BebopQuote, sellAmount: bigint, buyToken: Address, sellDec: number, buyDec: number) {
+  const leg = q.buyTokens[buyToken] ?? Object.values(q.buyTokens)[0];
+  if (!leg) throw new Error("quote returned no buy leg");
+  if (!q.tx) throw new Error("quote returned no tx — gasless=false was not honoured");
+
+  const expected = BigInt(leg.amount);
+  const minOut = BigInt(leg.minimumAmount ?? leg.amount);
+  const sell = Number(formatUnits(sellAmount, sellDec));
+  const out = Number(formatUnits(minOut, buyDec));
+
+  return {
+    minOut,
+    expected,
+    tx: q.tx,
+    block: {
+      sell,
+      expected: Number(formatUnits(expected, buyDec)),
+      minOut: out,
+      /** RFQ is firm: expected == minOut, so this is 0. JAM leaves real slippage room. */
+      slippageRoom: expected === 0n ? 0 : Number(((expected - minOut) * 10_000n) / expected) / 100,
+      executionPrice: out === 0 ? 0 : sell / out,
+      priceImpact: q.priceImpact,
+      quoteId: q.quoteId,
+      expiry: q.expiry,
+      expiresInSeconds: secondsToExpiry(q),
+      venue: q.tx.to,
+      approvalTarget: q.approvalTarget,
+      warnings: q.warnings,
+    },
+  };
+}
+
+/** Reject calldata aimed anywhere the deployed factory would refuse. */
+function assertVenue(q: BebopQuote, api: BebopApi) {
+  const venue = VENUES[api];
+  const to = q.tx!.to.toLowerCase();
+  if (to !== venue.router.toLowerCase() && to !== venue.settlement.toLowerCase()) {
+    throw new Error(`Bebop returned an unrecognised venue ${q.tx!.to}; the factory would reject it`);
+  }
+}
+
+/**
+ * Unwind an existing position. One function covers both directions because on-chain they
+ * are the same REDUCE action, differing only in how much collateral comes out:
+ *
+ *   close f       repay f of the debt, withdraw f of the collateral. Leverage is
+ *                 unchanged (both sides of HF scale together) and f of your equity is
+ *                 returned. f = 1 closes out entirely, using shares so the debt clears
+ *                 exactly.
+ *   deleverage f  repay f of the debt, withdraw only enough collateral to fund it.
+ *                 Equity stays in, leverage falls, health rises.
+ */
+async function priceClose(b: QuoteBody) {
+  const c = await context(b);
+  const { params, existing, price, collateral, loan } = c;
+  const f = b.fraction ?? 1;
+  if (!(f > 0 && f <= 1)) throw new Error("fraction must be between 0 and 1");
+  if (existing.borrowAssets === 0n && existing.collateral === 0n) throw new Error("no position to close");
+
+  const scaled = BigInt(Math.round(f * 1e6));
+  const full = b.mode === "close" && f >= 0.999;
+
+  // repay(shares) clears the debt exactly but rounds the ASSET cost up by ~1 wei, so a
+  // full close must flash slightly more than the debt reads.
+  const repayShares = full ? existing.borrowShares : 0n;
+  const repayAssets = full ? 0n : (existing.borrowAssets * scaled) / 1_000_000n;
+  const flash = full ? existing.borrowAssets + 10n : repayAssets;
+  if (flash === 0n) throw new Error("nothing to repay");
+  if (flash > c.state.liquidity) {
+    throw new Error(`market has only ${formatUnits(c.state.liquidity, loan.decimals)} ${loan.symbol} free`);
+  }
+
+  // How much collateral to pull and sell.
+  const withdrawAmount = full
+    ? existing.collateral
+    : b.mode === "deleverage"
+      // Just enough to raise `flash`, plus headroom for slippage so the swap can't fall short.
+      ? min(
+          existing.collateral,
+          (((flash * ORACLE_PRICE_SCALE) / price) * BigInt(Math.round((1 + b.maxSlippage / 100 + 0.01) * 1e6))) /
+            1_000_000n,
+        )
+      : (existing.collateral * scaled) / 1_000_000n;
+  if (withdrawAmount === 0n || withdrawAmount > existing.collateral) {
+    throw new Error("not enough collateral for that size");
+  }
+
+  const q = await quote({
+    api: b.api,
+    chain: "base",
+    sellTokens: params.collateralToken, // selling collateral back into debt token
+    buyTokens: params.loanToken,
+    sellAmounts: withdrawAmount,
+    takerAddress: c.position,
+    receiverAddress: c.position,
+    originAddress: c.owner,
+    gasless: false,
+    skipValidation: true,
+    slippage: b.maxSlippage,
+  });
+  assertVenue(q, b.api);
+  const s = swapBlock(q, withdrawAmount, params.loanToken, collateral.decimals, loan.decimals);
+
+  // The flash has to be repayable out of the swap proceeds, or the whole tx reverts.
+  if (s.minOut < flash) {
+    throw new Error(
+      `selling ${formatUnits(withdrawAmount, collateral.decimals)} ${collateral.symbol} guarantees only ` +
+        `${formatUnits(s.minOut, loan.decimals)} ${loan.symbol}, short of the ${formatUnits(flash, loan.decimals)} needed to repay the flash loan`,
+    );
+  }
+
+  const newCollateral = existing.collateral - withdrawAmount;
+  const newDebt = full ? 0n : existing.borrowAssets - repayAssets;
+  const newValue = (newCollateral * price) / ORACLE_PRICE_SCALE;
+  const postHf = newDebt === 0n ? null : Number((newValue * params.lltv) / newDebt) / 1e18;
+  // Surplus over the flash repayment goes back to the receiver.
+  const returned = s.minOut - flash;
+
+  // A full close leaves no debt, so there is no health floor to enforce.
+  const minHf = full ? 0n : BigInt(Math.round((b.minHealthFactor ?? 1.05) * 1e18));
+
+  const action = {
+    mode: 2, // REDUCE
+    market: params,
+    deadline: BigInt(q.expiry),
+    minHealthFactor: minHf,
+    receiver: c.owner,
+    equity: 0n,
+    flash,
+    borrowAmount: 0n,
+    repayShares,
+    repayAssets,
+    withdrawAmount,
+    maxSell: withdrawAmount,
+    minOut: s.minOut,
+  };
+
+  return {
+    mode: full ? "close-full" : b.mode,
+    position: { address: c.position, index: Number(c.index), deployed: true },
+    market: marketBlock(c, b.market),
+    swap: s.block,
+    health: {
+      preHf: existing.borrowAssets === 0n ? null : existing.healthFactor,
+      postHf,
+      minHf: Number(minHf) / 1e18,
+      preCollateral: Number(formatUnits(existing.collateral, collateral.decimals)),
+      postCollateral: Number(formatUnits(newCollateral, collateral.decimals)),
+      preDebt: Number(formatUnits(existing.borrowAssets, loan.decimals)),
+      postDebt: Number(formatUnits(newDebt, loan.decimals)),
+      equityAdded: 0,
+      exposure: Number(formatUnits(newValue, loan.decimals)),
+      postEquity: Number(formatUnits(newValue > newDebt ? newValue - newDebt : 0n, loan.decimals)),
+      postLeverage:
+        newValue > newDebt && newDebt > 0n
+          ? Number((newValue * WAD) / (newValue - newDebt) / 10n ** 14n) / 1e4
+          : null,
+      /** Debt token paid out to you by this action. */
+      returned: Number(formatUnits(returned, loan.decimals)),
+      priceDropToLiquidation: postHf && postHf > 0 ? 1 - 1 / postHf : null,
+      liquidationPrice: formatPrice(
+        liquidationPrice(newCollateral, newDebt, params.lltv),
+        collateral.decimals,
+        loan.decimals,
+      ),
+    },
+    // Nothing is pulled from the wallet: the position already holds the collateral.
+    tx: {
+      approve: null,
+      execute: {
+        to: c.factory,
+        data: encodeFunctionData({
+          abi: PositionFactoryAbi,
+          functionName: "execute",
+          args: [c.index, action, { target: q.tx!.to, approvalTarget: q.approvalTarget, data: q.tx!.data }],
+        }),
+        ...(await gasFields("execute")),
+      },
+    },
+  };
+}
+
+const min = (a: bigint, x: bigint) => (a < x ? a : x);
+
+async function priceOrder(b: QuoteBody) {
+  if (b.mode === "close" || b.mode === "deleverage") return priceClose(b);
+  if (!(b.leverage > 1)) throw new Error("leverage must be greater than 1");
+
+  const c = await context(b);
+  const { params, owner, factory, index, position, price, state, existing, collateral, loan, lltv } = c;
 
   const equity = parseUnits(b.equity, loan.decimals);
   const flash = (equity * BigInt(Math.round((b.leverage - 1) * 1e6))) / 1_000_000n;
@@ -190,6 +438,7 @@ async function priceOrder(b: QuoteBody) {
   });
 
   return {
+    mode: "open",
     position: { address: position, index: Number(index), deployed: existing.collateral > 0n },
     market: {
       name: b.market,
@@ -199,8 +448,8 @@ async function priceOrder(b: QuoteBody) {
       oraclePrice: formatPrice(price, collateral.decimals, loan.decimals),
       liquidity: Number(formatUnits(state.liquidity, loan.decimals)),
       utilization: state.utilization,
-      borrowApy: rates.borrowApy,
-      supplyApy: rates.supplyApy,
+      borrowApy: c.rates.borrowApy,
+      supplyApy: c.rates.supplyApy,
       maxLeverage,
     },
     swap: {
@@ -258,14 +507,16 @@ async function priceOrder(b: QuoteBody) {
                 functionName: "approve",
                 args: [position, equity],
               }),
+              ...(await gasFields("approve")),
             },
-      open: {
+      execute: {
         to: factory,
         data: encodeFunctionData({
           abi: PositionFactoryAbi,
           functionName: "execute",
           args: [index, action, { target: q.tx.to, approvalTarget: q.approvalTarget, data: q.tx.data }],
         }),
+        ...(await gasFields("execute")),
       },
     },
   };
