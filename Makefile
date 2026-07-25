@@ -66,16 +66,30 @@ deploy-local: build
 	RPC_URL=$(FORK_RPC) bun scripts/deploy.ts
 
 ## Deploy to REAL Base with real funds. Gated so it cannot happen by tab-completion.
+#
+# forge create -i prompts for the key and never writes it anywhere, unlike the .env
+# PRIVATE_KEY path deploy-local uses. NEVER put a real key in .env, and never fund the
+# anvil key that lives there — it is publicly known and swept by bots within seconds.
+MORPHO_BLUE       := 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb
+BEBOP_ROUTER      := 0xBeb0009ACa35087ce7cCF11637E24dd1Aad3bf2A
+BEBOP_SETTLEMENT  := 0xbbbbbBB520d69a9775E85b458C58c648259FAD5F
+
 deploy: build
 	@[ "$(CONFIRM)" = "yes" ] || { \
 	  echo ""; \
 	  echo "  This deploys PositionFactory to Base MAINNET and spends real ETH."; \
-	  echo "  The contracts are unaudited. Start with 1-5 USDC at 2x."; \
+	  echo "  The contracts are UNAUDITED. Start with 10-20 USDC at 2x."; \
 	  echo ""; \
 	  echo "  Re-run:  make deploy CONFIRM=yes"; \
 	  echo ""; \
 	  exit 1; }
-	bun scripts/deploy.ts
+	@echo "You will be prompted for a private key. It is not written to disk."
+	@cd contracts && forge create src/PositionFactory.sol:PositionFactory \
+	  --rpc-url $$RPC_URL --broadcast -i \
+	  --constructor-args $(MORPHO_BLUE) $(BEBOP_ROUTER) $(BEBOP_SETTLEMENT)
+	@echo ""
+	@echo "  Put the 'Deployed to' address in .env as FACTORY_ADDRESS=0x..., then: make dev"
+	@echo ""
 
 ## API + UI on one port, reading real Base. The frontend is static ES modules served by
 ## the backend — no bundler, no separate process, no CORS.
