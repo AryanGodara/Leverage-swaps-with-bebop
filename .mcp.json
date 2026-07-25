@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "bebop-docs": {
+      "type": "http",
+      "url": "https://docs.bebop.xyz/mcp"
+    },
+    "bun-docs": {
+      "type": "http",
+      "url": "https://bun.sh/docs/mcp"
+    }
+  }
+}
