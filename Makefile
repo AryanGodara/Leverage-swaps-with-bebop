@@ -34,11 +34,27 @@ test:
 
 # One RPC_URL in .env (keyed endpoint) is the single upstream. `dev-fork` is the only
 # thing that points at anvil, so tests and scripts keep reading real Base.
-.PHONY: anvil deploy deploy-local build backend frontend dev dev-fork fund e2e e2e-ui
+.PHONY: anvil fork-reset deploy deploy-local build backend frontend dev dev-fork fund e2e e2e-ui
 FORK_RPC := http://127.0.0.1:8545
 
+# --state loads .anvil-state.json on start and dumps it on SIGINT, so Ctrl-C keeps the
+# deployed factory, your positions and your balances across restarts.
+#
+# The pinned block is not optional. Without it anvil re-forks at the LATEST upstream block
+# on restart and overlays the saved state, so contracts we touched keep old storage while
+# everything else jumps forward. Morpho's adaptive IRM underflows on exactly that
+# inconsistency. Pinning keeps the overlay coherent, and makes the fork reproducible.
 anvil:
-	anvil --fork-url $$RPC_URL --chain-id 8453
+	@[ -f .anvil-block ] || cast block-number --rpc-url $$RPC_URL > .anvil-block
+	@echo "forking Base at block $$(cat .anvil-block) (pinned; make fork-reset to move on)"
+	anvil --fork-url $$RPC_URL --chain-id 8453 \
+	      --fork-block-number $$(cat .anvil-block) \
+	      --state .anvil-state.json
+
+## Throw away fork state and re-pin to the current block.
+fork-reset:
+	rm -f .anvil-state.json .anvil-block .factory.local
+	@echo "fork state cleared; run 'make anvil' then 'make deploy-local'"
 
 ## Compile contracts and regenerate the typed ABIs the backend and scripts import.
 build:

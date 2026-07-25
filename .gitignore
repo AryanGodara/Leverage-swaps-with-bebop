@@ -21,3 +21,7 @@ src/abis.generated.ts
 .playwright-mcp/
 .DS_Store
 __pycache__/
+
+# anvil fork state, dumped on Ctrl-C by `make anvil`
+.anvil-state.json
+.anvil-block
