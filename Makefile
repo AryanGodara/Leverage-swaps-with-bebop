@@ -1,19 +1,25 @@
 FORGE_STD_TAG := v1.16.2
+OZ_TAG := v5.6.1
 
 .PHONY: setup test clean
 
 ## Everything needed to start coding. Only .env still needs filling in.
-setup: node_modules contracts/lib/forge-std .env
+setup: node_modules contracts/lib/forge-std contracts/lib/openzeppelin-contracts .env
 	@echo "ready. fill in BEBOP_SOURCE_AUTH in .env"
 
 node_modules:
 	bun install
 
-# Plain shallow clone, not a submodule: nothing to init on fresh clones, and the
-# pinned tag keeps it reproducible. .git is stripped so it isn't a nested repo.
+# Plain shallow clones, not submodules: nothing to init on fresh clones, and the
+# pinned tags keep them reproducible. .git is stripped so they aren't nested repos.
 contracts/lib/forge-std:
 	git -c advice.detachedHead=false clone --quiet --depth 1 --branch $(FORGE_STD_TAG) \
 		https://github.com/foundry-rs/forge-std $@
+	rm -rf $@/.git
+
+contracts/lib/openzeppelin-contracts:
+	git -c advice.detachedHead=false clone --quiet --depth 1 --branch $(OZ_TAG) \
+		https://github.com/OpenZeppelin/openzeppelin-contracts $@
 	rm -rf $@/.git
 
 .env:
@@ -22,6 +28,47 @@ contracts/lib/forge-std:
 test:
 	bun test
 	cd contracts && forge test
+
+# ---------------------------------------------------------------- local testing
+# Three terminals: `make anvil`, then `make deploy-local`, then `make dev`.
+
+# One RPC_URL in .env (keyed endpoint) is the single upstream. `dev-fork` is the only
+# thing that points at anvil, so tests and scripts keep reading real Base.
+.PHONY: anvil deploy-local build backend frontend dev dev-fork fund e2e
+FORK_RPC := http://127.0.0.1:8545
+
+anvil:
+	anvil --fork-url $$RPC_URL --chain-id 8453
+
+## Compile contracts and regenerate the typed ABIs the backend and scripts import.
+build:
+	cd contracts && forge build
+	bun run abis
+
+## Deploy PositionFactory to the fork and write .factory.local (the server reads it live).
+deploy-local: build
+	RPC_URL=$(FORK_RPC) bun scripts/deploy-local.ts
+
+## API + UI on one port, reading real Base. The frontend is static ES modules served by
+## the backend — no bundler, no separate process, no CORS.
+backend dev:
+	bun --hot src/server.ts
+
+## Same, but reading the local anvil fork. Use this one for end-to-end testing.
+dev-fork:
+	RPC_URL=$(FORK_RPC) bun --hot src/server.ts
+
+## Send USDC to an address on the fork so Approve/Open can actually run.
+##   make fund TO=0xYourWallet [AMOUNT=5000]
+fund:
+	RPC_URL=$(FORK_RPC) bun scripts/fund-local.ts $(TO) $(or $(AMOUNT),5000)
+
+frontend:
+	@echo "The frontend has no build step. It is served by the backend at http://localhost:$${PORT:-3000}/ — run 'make dev-fork'."
+
+## Real Bebop quote executed against the fork, no browser involved.
+e2e: build
+	bun scripts/e2e-open.ts --api pmm --leverage 3 --equity 1000
 
 clean:
 	rm -rf node_modules contracts/lib contracts/out contracts/cache src/abis.generated.ts

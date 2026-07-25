@@ -1,0 +1,3 @@
+[test]
+# Without this, `bun test` walks contracts/lib/ and runs OpenZeppelin's own JS test suite.
+root = "./test"
