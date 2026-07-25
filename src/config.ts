@@ -33,21 +33,6 @@ if (!isChainSlug(env.chain)) {
 }
 
 /**
- * Aave v3 addresses, read off PoolAddressesProvider onchain (see test/aave.test.ts,
- * which re-derives these and fails if a deployment ever moves).
- * ponytail: Base only. Add a chain when we actually deploy there — the values come
- * from `cast call <provider> "getPool()(address)"`, not from a hardcoded table.
- */
-export const AAVE = {
-  base: {
-    addressesProvider: "0xe20fCBdBfFC4Dd138cE8b2E6FBb6CB49777ad64D",
-    pool: "0xA238Dd80C259a72e81d7e4664a9801593F98d1c5",
-    oracle: "0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156",
-    dataProvider: "0x0F43731EB8d45A581f4a36DD74F5f358bc90C73A",
-  },
-} satisfies Partial<Record<ChainSlug, Record<string, Address>>>;
-
-/**
  * Morpho Blue. Credit layer for this project — Aave stays wired up for comparison.
  * Markets are isolated (loanToken, collateralToken, oracle, irm, lltv) tuples; the id is
  * keccak256 of that tuple, so nothing needs registering. Params below came from

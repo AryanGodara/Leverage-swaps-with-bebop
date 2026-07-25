@@ -60,9 +60,17 @@ describe("morpho market reads (live Base)", () => {
     expect(ethUsdc).toBeGreaterThan(100);
     expect(ethUsdc).toBeLessThan(100_000);
 
-    const { getAssetPriceUsd } = await import("../src/aave");
-    const aaveEth = await getAssetPriceUsd(MORPHO_MARKETS["WETH/USDC"].collateralToken);
-    // Two independent oracle stacks; 2% apart is generous but catches scale errors.
+    // Cross-check against Aave's oracle: a completely independent price stack. This is
+    // what catches a mistake in the 1e36 scaling, which would otherwise misprice silently.
+    const aaveEth = Number(
+      await clientFor("mainnet").readContract({
+        address: "0x2Cc0Fc26eD4563A5ce5e8bdcfe1A2878676Ae156", // AaveOracle on Base
+        abi: [{ type: "function", name: "getAssetPrice", stateMutability: "view",
+                inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] }] as const,
+        functionName: "getAssetPrice",
+        args: [MORPHO_MARKETS["WETH/USDC"].collateralToken],
+      }),
+    ) / 1e8; // Aave quotes USD with 8 decimals
     expect(Math.abs(ethUsdc - aaveEth) / aaveEth).toBeLessThan(0.02);
   }, 20_000);
 
