@@ -6,7 +6,7 @@
  * web3 library — it asks here for a quote and gets back ready-to-send calldata, then uses
  * window.ethereum only to sign and broadcast.
  */
-import { parseUnits, formatUnits, isAddress, encodeFunctionData, erc20Abi, type Address } from "viem";
+import { parseUnits, formatUnits, isAddress, getAddress, encodeFunctionData, erc20Abi, type Address } from "viem";
 import { env, MORPHO, MORPHO_MARKETS, tokenAt, factoryAddress, type MarketName } from "./config";
 import { quote, chains, secondsToExpiry, BebopError, type BebopApi } from "./bebop";
 import {
@@ -57,6 +57,10 @@ async function priceOrder(b: QuoteBody) {
   if (!isAddress(b.owner)) throw new Error("connect a wallet first");
   if (!(b.leverage > 1)) throw new Error("leverage must be greater than 1");
 
+  // Wallets return accounts lowercased from eth_accounts, and Bebop rejects a non-EIP-55
+  // origin_address with `InvalidApiRequest: Origin address not checksummed`.
+  const owner = getAddress(b.owner);
+
   const factory = factoryAddress();
   if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
 
@@ -70,7 +74,7 @@ async function priceOrder(b: QuoteBody) {
     address: factory,
     abi: factoryAbi,
     functionName: "positionOf",
-    args: [b.owner, index],
+    args: [owner, index],
   });
 
   const [price, state, existing] = await Promise.all([
@@ -102,7 +106,7 @@ async function priceOrder(b: QuoteBody) {
     sellAmounts: sellAmount,
     takerAddress: position,
     receiverAddress: position,
-    originAddress: b.owner, // the real user behind the contract taker
+    originAddress: owner, // the real user behind the contract taker
     gasless: false, // firm price, self-executed — the only mode usable in a flashloan
     skipValidation: true, // the position holds nothing at quote time
     slippage: b.maxSlippage,
@@ -134,7 +138,7 @@ async function priceOrder(b: QuoteBody) {
     market: params,
     deadline: BigInt(q.expiry), // never outlive the quote
     minHealthFactor: minHf,
-    receiver: b.owner,
+    receiver: owner,
     equity,
     flash,
     borrowAmount: 0n,
@@ -149,7 +153,7 @@ async function priceOrder(b: QuoteBody) {
     address: params.loanToken,
     abi: erc20Abi,
     functionName: "allowance",
-    args: [b.owner, position],
+    args: [owner, position],
   });
 
   return {
@@ -189,8 +193,17 @@ async function priceOrder(b: QuoteBody) {
       postCollateral: Number(formatUnits(newCollateral, collateral.decimals)),
       preDebt: Number(formatUnits(existing.borrowAssets, loan.decimals)),
       postDebt: Number(formatUnits(newDebt, loan.decimals)),
-      equity: Number(b.equity),
+      /** What the user puts in on THIS action. */
+      equityAdded: Number(b.equity),
       exposure: Number(formatUnits(newValue, loan.decimals)),
+      /**
+       * Resulting leverage of the whole position, not of this action. Dividing total
+       * exposure by only the newly added equity overstates it badly when topping up an
+       * existing position, so equity here is exposure - debt.
+       */
+      postEquity: Number(formatUnits(newValue > newDebt ? newValue - newDebt : 0n, loan.decimals)),
+      postLeverage:
+        newValue > newDebt ? Number(((newValue * WAD) / (newValue - newDebt)) / 10n ** 14n) / 1e4 : null,
       liquidationPrice: formatPrice(
         liquidationPrice(newCollateral, newDebt, params.lltv),
         collateral.decimals,
@@ -303,8 +316,9 @@ const server = Bun.serve({
 
     "/api/positions": async (req) => {
       try {
-        const owner = new URL(req.url).searchParams.get("owner");
-        if (!owner || !isAddress(owner)) throw new Error("owner query param must be an address");
+        const raw = new URL(req.url).searchParams.get("owner");
+        if (!raw || !isAddress(raw)) throw new Error("owner query param must be an address");
+        const owner = getAddress(raw); // wallets hand us lowercase
         const factory = factoryAddress();
         if (!factory) throw new Error("no PositionFactory deployed — run `make deploy-local`");
 
