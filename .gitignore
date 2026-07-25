@@ -14,7 +14,10 @@ contracts/cache/
 contracts/broadcast/
 contracts/lib/
 src/abis.generated.ts
+# written by `make deploy-local`, points the server at the fork's factory
+.factory.local
 
 # misc
+.playwright-mcp/
 .DS_Store
 __pycache__/
