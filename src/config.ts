@@ -121,10 +121,13 @@ const byAddress = new Map(
  */
 export function factoryAddress(): Address | null {
   if (env.factoryAddress) return env.factoryAddress;
-  if (!/^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)/.test(env.rpcUrl)) return null;
+
+  const local = /^https?:\/\/(127\.0\.0\.1|localhost|0\.0\.0\.0)/.test(env.rpcUrl);
+  const file = local ? "../.factory.local" : `../deployments/base-${CHAINS[env.chain].id}.json`;
   try {
-    const s = readFileSync(new URL("../.factory.local", import.meta.url), "utf8").trim();
-    return isAddress(s) ? s : null;
+    const raw = readFileSync(new URL(file, import.meta.url), "utf8").trim();
+    const value = local ? raw : (JSON.parse(raw).contracts?.PositionFactory ?? "");
+    return isAddress(value) ? value : null;
   } catch {
     return null;
   }

@@ -25,3 +25,6 @@ __pycache__/
 # anvil fork state, dumped on Ctrl-C by `make anvil`
 .anvil-state.json
 .anvil-block
+
+# deployment records are committed; per-contract ABIs are generated
+deployments/abi/

@@ -66,14 +66,9 @@ deploy-local: build
 	RPC_URL=$(FORK_RPC) bun scripts/deploy.ts
 
 ## Deploy to REAL Base with real funds. Gated so it cannot happen by tab-completion.
-#
-# forge create -i prompts for the key and never writes it anywhere, unlike the .env
-# PRIVATE_KEY path deploy-local uses. NEVER put a real key in .env, and never fund the
-# anvil key that lives there — it is publicly known and swept by bots within seconds.
-MORPHO_BLUE       := 0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb
-BEBOP_ROUTER      := 0xBeb0009ACa35087ce7cCF11637E24dd1Aad3bf2A
-BEBOP_SETTLEMENT  := 0xbbbbbBB520d69a9775E85b458C58c648259FAD5F
-
+## Deploys + verifies BOTH contracts and writes deployments/base-8453.json.
+##   make deploy CONFIRM=yes                        prompts for the key
+##    PRIVATE_KEY=0x... make deploy CONFIRM=yes      leading space keeps it out of history
 deploy: build
 	@[ "$(CONFIRM)" = "yes" ] || { \
 	  echo ""; \
@@ -83,16 +78,9 @@ deploy: build
 	  echo "  Re-run:  make deploy CONFIRM=yes"; \
 	  echo ""; \
 	  exit 1; }
-	@echo "You will be prompted for a private key. It is not written to disk."
-	@cd contracts && forge create src/PositionFactory.sol:PositionFactory \
-	  --rpc-url $$RPC_URL --broadcast -i \
-	  --constructor-args $(MORPHO_BLUE) $(BEBOP_ROUTER) $(BEBOP_SETTLEMENT)
-	@echo ""
-	@echo "  Put the 'Deployed to' address in .env as FACTORY_ADDRESS=0x..., then: make dev"
-	@echo ""
+	@bash scripts/deploy-mainnet.sh
 
-## API + UI on one port, reading real Base. The frontend is static ES modules served by
-## the backend — no bundler, no separate process, no CORS.
+## API + UI on one port, reading whatever RPC_URL points at (real Base by default).
 #
 # --watch, not --hot. --hot swaps modules in place and keeps live state, which for this
 # server means the 1 RPS queue and the viem client survive a reload; after a few edits the
@@ -100,17 +88,17 @@ deploy: build
 backend dev:
 	bun --watch src/server.ts
 
-## Same, but reading the local anvil fork. Use this one for end-to-end testing.
+## Same, but reading the local anvil fork. Use this one for fork testing.
 dev-fork:
 	RPC_URL=$(FORK_RPC) bun --watch src/server.ts
 
-## Send USDC to an address on the fork so Approve/Open can actually run.
-##   make fund TO=0xYourWallet [AMOUNT=5000]
+## Send USDC + ETH to an address on the fork. Fork only; there is no mainnet faucet.
+##   make fund TO=0xYourWallet [AMOUNT=25000]
 fund:
-	RPC_URL=$(FORK_RPC) bun scripts/fund-local.ts $(TO) $(or $(AMOUNT),5000)
+	RPC_URL=$(FORK_RPC) bun scripts/fund-local.ts $(TO) $(or $(AMOUNT),25000)
 
 frontend:
-	@echo "The frontend has no build step. It is served by the backend at http://localhost:$${PORT:-3000}/ — run 'make dev-fork'."
+	@echo "The frontend has no build step. It is served by the backend at http://localhost:$${PORT:-3000}/ — run 'make dev' or 'make dev-fork'."
 
 ## Real Bebop quote executed against the fork, no browser involved.
 e2e: build
