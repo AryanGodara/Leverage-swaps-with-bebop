@@ -64,8 +64,9 @@ if (q.health.postHf < q.health.minHf) {
 
 // ---------------------------------------------------------------- 2. send what it gave us
 
-async function sendTx(tx: { to: Address; data: Hex }, label: string) {
-  const hash = await wallet.sendTransaction({ to: tx.to, data: tx.data });
+async function sendTx(tx: { to: Address; data: Hex; gas?: Hex }, label: string) {
+  // Same gas fields the browser forwards; estimation under-shoots nested flash calls.
+  const hash = await wallet.sendTransaction({ to: tx.to, data: tx.data, ...(tx.gas ? { gas: BigInt(tx.gas) } : {}) });
   const r = await pub.waitForTransactionReceipt({ hash });
   if (r.status !== "success") die(`${label} reverted — trace: cast run ${hash} --rpc-url ${ANVIL}`);
   console.log(`  ${label} ok  gas ${r.gasUsed}`);
@@ -74,7 +75,7 @@ async function sendTx(tx: { to: Address; data: Hex }, label: string) {
 
 console.log("\nexecuting...");
 if (q.tx.approve) await sendTx(q.tx.approve, "approve");
-await sendTx(q.tx.open, "open");
+await sendTx(q.tx.execute, "open");
 
 // ---------------------------------------------------------------- 3. read back via the API
 

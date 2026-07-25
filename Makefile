@@ -34,7 +34,7 @@ test:
 
 # One RPC_URL in .env (keyed endpoint) is the single upstream. `dev-fork` is the only
 # thing that points at anvil, so tests and scripts keep reading real Base.
-.PHONY: anvil fork-reset deploy deploy-local build backend frontend dev dev-fork fund e2e e2e-ui
+.PHONY: anvil fork-reset deploy deploy-local build backend frontend dev dev-fork fund e2e e2e-ui e2e-close
 FORK_RPC := http://127.0.0.1:8545
 
 # --state loads .anvil-state.json on start and dumps it on SIGINT, so Ctrl-C keeps the
@@ -107,6 +107,10 @@ e2e: build
 ##   make e2e-ui [MARKET=cbBTC/USDC] [EQUITY=2500] [LEVERAGE=3]
 e2e-ui:
 	bun scripts/e2e-ui.ts
+
+## Unwind an existing position through the API: deleverage, partial close, full close.
+e2e-close:
+	bun scripts/e2e-close.ts
 
 clean:
 	rm -rf node_modules contracts/lib contracts/out contracts/cache src/abis.generated.ts

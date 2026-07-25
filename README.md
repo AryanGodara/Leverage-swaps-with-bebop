@@ -115,6 +115,37 @@ it, straight off the chain. The commands are built server-side because deriving 
 id means `keccak256(abi.encode(MarketParams))`, and the browser has no crypto library and
 needs none.
 
+**manage** opens the unwind controls. On-chain both are the same `REDUCE` action, differing
+only in how much collateral comes out:
+
+| | what it does | effect |
+|---|---|---|
+| **close f** | repay `f` of the debt, withdraw `f` of the collateral | leverage unchanged, health unchanged, `f` of your equity paid out |
+| **deleverage f** | repay `f` of the debt, withdraw only enough collateral to fund it | equity stays in, leverage falls, health rises |
+
+`close 100%` repays by **shares** rather than assets, so the debt clears exactly rather
+than leaving dust. It flashes a few wei over the read debt because `repay(shares)` rounds
+the asset cost up.
+
+The quote panel serves every mode — the swap direction, labels and the action button flip
+off the `mode` field in the response.
+
+`make e2e-close` drives all three through the HTTP API and asserts the invariants,
+including that a proportional close leaves the health factor untouched.
+
+### Gas fields are explicit, deliberately
+
+Every transaction the server hands out carries `gas`, `maxFeePerGas` and
+`maxPriorityFeePerGas`. Two reasons, both learned the hard way:
+
+- MetaMask prices chain 8453 with its own gas API, which knows real Base and not your
+  fork, and renders **"Network fee: Unavailable"** if left to estimate.
+- Estimation under-shoots these transactions anyway. The swap runs inside a flash-loan
+  callback, so the 63/64 rule starves the inner call and it reverts `OutOfGas`.
+
+The limit is a measured constant, not an estimate — estimating an open would revert before
+the ERC-20 approval exists, and an over-sized *limit* is free since you pay for gas used.
+
 ## Contracts
 
 One `Position` clone per position. It has to be a contract, and it has to be *this*
@@ -272,6 +303,8 @@ interactions to go stale, which is exactly why it is the v1 venue.
   changes. A relayer's only degree of freedom is price improvement above `minOut`.
 - **HF keeper / stop-loss.** Needs the relayer path. There is no public orderbook here, so
   the trustless stop that CoW got for free becomes a real service.
+- **Increase.** `Mode.INCREASE` exists in the contract and is unit-tested, but has no UI.
+  Adding to a position today means opening again at the same index.
 - **`partialFillOffset` patching** for full-close dust. The on-chain patch is a single
   32-byte write at `4 + offset*32`. Implement when a fork test actually shows drift.
 - **Mainnet.** 1–5 USDC of equity at 2x, then keep a `PROVEN.md` with a tx hash per action.
