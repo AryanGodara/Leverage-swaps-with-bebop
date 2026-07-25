@@ -15,8 +15,15 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# Capture the caller's key BEFORE .env is sourced. .env holds anvil's dev key for fork
+# work; letting it win here would both hijack the interactive prompt and hand mainnet a
+# publicly-known key. Only a key passed on this command line counts.
+CLI_KEY="${PRIVATE_KEY:-}"
+
 [ -f .env ] && set -a && . ./.env && set +a
 : "${RPC_URL:?RPC_URL not set in .env}"
+
+PRIVATE_KEY="$CLI_KEY"
 
 CHAIN_ID=8453
 MORPHO_BLUE=0xBBBBBbbBBb9cC5e90e3b3Af64bdAF62C37EEFFCb
@@ -33,9 +40,8 @@ esac
 
 # The anvil dev key is public and swept by bots; it must never be used on mainnet.
 ANVIL_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80
-if [ "${PRIVATE_KEY:-}" = "$ANVIL_KEY" ]; then
-  echo "PRIVATE_KEY is anvil's well-known dev key. Never use it on mainnet."
-  echo "Unset it for this command, or pass your own:   PRIVATE_KEY=0x... make deploy CONFIRM=yes"
+if [ "$PRIVATE_KEY" = "$ANVIL_KEY" ]; then
+  echo "That is anvil's well-known dev key — it is public and bots sweep it. Use your own."
   exit 1
 fi
 
@@ -61,14 +67,17 @@ echo
 
 # ---------------------------------------------------------------- deploy
 
-cd contracts
-raw=$(forge create src/PositionFactory.sol:PositionFactory \
-  --rpc-url "$RPC_URL" --broadcast "${SIGNER[@]}" "${VERIFY[@]}" \
-  --constructor-args "$MORPHO_BLUE" "$BEBOP_ROUTER" "$BEBOP_SETTLEMENT" 2>&1 | tee /dev/stderr)
-cd ..
+# Tee to a file rather than capturing in $(...). Command substitution would swallow the
+# interactive key prompt, and stderr must stay attached to the terminal for it to work.
+LOG=$(mktemp)
+trap 'rm -f "$LOG"' EXIT
 
-FACTORY=$(echo "$raw" | grep -oE 'Deployed to: 0x[0-9a-fA-F]{40}' | grep -oE '0x[0-9a-fA-F]{40}' | head -1)
-TXHASH=$(echo "$raw" | grep -oE 'Transaction hash: 0x[0-9a-fA-F]{64}' | grep -oE '0x[0-9a-fA-F]{64}' | head -1)
+(cd contracts && forge create src/PositionFactory.sol:PositionFactory \
+  --rpc-url "$RPC_URL" --broadcast ${SIGNER[@]+"${SIGNER[@]}"} ${VERIFY[@]+"${VERIFY[@]}"} \
+  --constructor-args "$MORPHO_BLUE" "$BEBOP_ROUTER" "$BEBOP_SETTLEMENT") | tee "$LOG"
+
+FACTORY=$(grep -oE 'Deployed to: 0x[0-9a-fA-F]{40}' "$LOG" | grep -oE '0x[0-9a-fA-F]{40}' | head -1)
+TXHASH=$(grep -oE 'Transaction hash: 0x[0-9a-fA-F]{64}' "$LOG" | grep -oE '0x[0-9a-fA-F]{64}' | head -1)
 [ -n "$FACTORY" ] || { echo "could not parse the deployed address from forge output"; exit 1; }
 
 IMPL=$(cast call "$FACTORY" "IMPL()(address)" --rpc-url "$RPC_URL")

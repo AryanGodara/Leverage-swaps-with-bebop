@@ -4,6 +4,11 @@ out = "out"
 libs = ["lib"]
 test = "test"
 solc = "0.8.28"
+# Pinned explicitly rather than left to the compiler default. Base runs Cancun, and it is
+# Cancun that provides EIP-1153 tstore/tload for the flash-loan reentrancy guard. 0.8.28
+# already defaults here, but 0.8.30+ defaults to `prague` — which would emit opcodes Base
+# cannot execute. Keep this line if the compiler is ever bumped.
+evm_version = "cancun"
 optimizer = true
 optimizer_runs = 200
 remappings = [
@@ -17,3 +22,10 @@ base = "${RPC_URL}"
 [fmt]
 line_length = 110
 number_underscore = "thousands"
+
+[lint]
+# Test mocks are deliberately minimal (unchecked transfers are the point of a stub), and
+# `block.timestamp > deadline` is exactly what a deadline is. Warnings here only obscured
+# real output during deploys.
+ignore = ["test/*", "test/mocks/*"]
+exclude_lints = ["block-timestamp"]
